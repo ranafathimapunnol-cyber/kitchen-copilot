@@ -35,7 +35,7 @@ type Dialog =
   | { kind: "add"; role: "STAFF" | "KITCHEN_MANAGER" }
   | null;
 
-/** Stage 10: campus user accounts (ADMIN only). STAFF permissions stay on Staff Management. */
+/** Stage 10: campus user accounts (ADMIN only). STAFF permissions stay on User Management (/dashboard/staff). */
 export default function UsersPage() {
   const toast = useToast();
   const [items, setItems] = useState<Account[] | null>(null);
@@ -142,7 +142,7 @@ export default function UsersPage() {
         icon={UserCog}
         eyebrow="Administration"
         title="User Accounts"
-        description="Accounts on your campus: names, roles, access status and sign-in security. Permissions for Staff are set on Staff Management."
+        description="Accounts on your campus: names, roles, access status and sign-in security. Permissions for Staff are set on User Management."
         actions={<>
           <Button icon={<UserPlus size={16} />} onClick={() => openAdd("STAFF")} data-add-staff>Add Staff</Button>
           <Button variant="secondary" icon={<ChefHat size={16} />} onClick={() => openAdd("KITCHEN_MANAGER")} data-add-manager>Add Kitchen Manager</Button>

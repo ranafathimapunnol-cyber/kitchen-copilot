@@ -247,3 +247,52 @@ def test_task_visibility_and_isolation(client, db, world):
     assert client.put(f"/api/tasks/{mine['id']}", params={"version": 1},
                       json={"title": "Steal", "category": "GENERAL", "assigned_to": b.staff.id}).status_code == 404
     assert db.query(StaffTask).count() == 2
+
+
+# ---------------- User Management directory ----------------
+
+def test_user_management_lists_staff_and_kitchen_managers_of_own_campus(client, db, world):
+    a, b = world.a, world.b
+    old = User(campus_id=a.campus.id, full_name="Former Staff", email="former.staff@example.com",
+               password_hash=PASSWORD_HASH, role=UserRole.STAFF, is_active=False)
+    db.add(old)
+    db.commit()
+    act_as(client, a.admin)
+    rows = ok(client.get("/api/authorization/staff"))
+    by_id = {r["id"]: r for r in rows}
+    assert by_id[a.manager.id]["role"] == "KITCHEN_MANAGER"            # the missing Kitchen Manager
+    assert by_id[a.staff.id]["role"] == "STAFF"
+    assert by_id[old.id]["is_active"] is False                         # inactive accounts are listed
+    assert a.admin.id not in by_id                                      # Admins are not managed here
+    assert not {b.manager.id, b.staff.id} & set(by_id)                  # other campus never listed
+
+    manager = ok(client.get(f"/api/authorization/staff/{a.manager.id}"))
+    assert manager["staff"]["role"] == "KITCHEN_MANAGER" and manager["permissions"] == []
+    assert ok(client.get(f"/api/authorization/staff/{old.id}"))["staff"]["is_active"] is False
+    assert client.get(f"/api/authorization/staff/{b.manager.id}").status_code == 404
+
+    perm = db.query(Permission).filter_by(permission_code="task.read").one()
+    # Permissions stay assignable to active Staff only.
+    assert client.put(f"/api/authorization/staff/{a.manager.id}/permissions",
+                      json={"permission_ids": [perm.id]}).status_code == 404
+    response = client.put(f"/api/authorization/staff/{old.id}/permissions", json={"permission_ids": [perm.id]})
+    assert response.status_code == 409 and "Reactivate" in response.json()["detail"]
+    db.expire_all()
+    assert db.get(User, a.manager.id).role == UserRole.KITCHEN_MANAGER   # nothing changed
+
+
+@pytest.mark.parametrize("who", ["manager", "staff"])
+def test_only_admins_open_user_management(client, world, who):
+    act_as(client, getattr(world.a, who))
+    assert client.get("/api/authorization/staff").status_code == 403
+    assert client.get(f"/api/authorization/staff/{world.a.manager.id}").status_code == 403
+
+
+def test_user_management_lists_kitchen_managers_first(client, db, world):
+    a = world.a
+    db.add_all([User(campus_id=a.campus.id, full_name=f"Aaron {i}", email=f"aaron{i}@example.com",
+                     password_hash=PASSWORD_HASH, role=UserRole.STAFF, is_active=True) for i in range(3)])
+    db.commit()
+    act_as(client, a.admin)
+    rows = ok(client.get("/api/authorization/staff"))
+    assert rows[0]["role"] == "KITCHEN_MANAGER"

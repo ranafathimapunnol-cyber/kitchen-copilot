@@ -208,7 +208,7 @@ export const NAV_GROUPS: NavGroup[] = [
     label: "Administration",
     items: [
       { label: "User Accounts", href: "/dashboard/users", icon: UserCog },
-      { label: "Staff Management", href: "/dashboard/staff", icon: Users },
+      { label: "User Management", href: "/dashboard/staff", icon: Users },
       { label: "Audit Log", href: "/dashboard/audit", icon: ScrollText },
       { label: "Account Security", href: "/dashboard/account", icon: ShieldCheck },
     ],

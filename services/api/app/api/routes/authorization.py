@@ -1,6 +1,7 @@
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import (
@@ -54,12 +55,40 @@ def get_campus_staff(
     )
 
     if not staff:
+        inactive = (
+            db.query(User.id)
+            .filter(User.id == user_id, User.campus_id == admin.campus_id,
+                    User.role == UserRole.STAFF, User.is_active.is_(False))
+            .first()
+        )
+        if inactive:
+            raise HTTPException(
+                status_code=409,
+                detail="Reactivate this account on User Accounts before changing its permissions.",
+            )
         raise HTTPException(
             status_code=404,
             detail="Staff member not found.",
         )
 
     return staff
+
+
+# Accounts shown on User Management: the campus's Staff and Kitchen Managers,
+# active and inactive. Only active Staff have assignable permissions; a
+# Kitchen Manager's access comes from the role (KITCHEN_MANAGER_PERMISSIONS).
+MANAGED_ROLES = (UserRole.STAFF, UserRole.KITCHEN_MANAGER)
+
+
+def get_campus_member(user_id: int, admin: User, db: Session) -> User:
+    member = (
+        db.query(User)
+        .filter(User.id == user_id, User.campus_id == admin.campus_id, User.role.in_(MANAGED_ROLES))
+        .first()
+    )
+    if not member:
+        raise HTTPException(status_code=404, detail="Account not found.")
+    return member
 
 
 def get_active_staff_permissions(
@@ -208,25 +237,30 @@ def list_staff(
     db: Session = Depends(get_db),
     admin: User = Depends(require_roles(UserRole.ADMIN)),
 ):
-    staff_members = (
+    # Staff and Kitchen Managers of the Admin's campus, active and inactive,
+    # each with its role (the User Management directory). Admins are not
+    # listed: they are not managed here.
+    members = (
         db.query(User)
         .filter(
             User.campus_id == admin.campus_id,
-            User.role == UserRole.STAFF,
-            User.is_active.is_(True),
+            User.role.in_(MANAGED_ROLES),
         )
-        .order_by(User.full_name)
+        # Kitchen Managers first, then active before inactive, then by name.
+        .order_by(case((User.role == UserRole.KITCHEN_MANAGER, 0), else_=1), User.is_active.desc(),
+                  func.lower(User.full_name))
         .all()
     )
 
     return [
         {
-            "id": staff.id,
-            "full_name": staff.full_name,
-            "email": staff.email,
-            "is_active": staff.is_active,
+            "id": member.id,
+            "full_name": member.full_name,
+            "email": member.email,
+            "is_active": member.is_active,
+            "role": member.role.value,
         }
-        for staff in staff_members
+        for member in members
     ]
 
 
@@ -240,16 +274,20 @@ def get_staff_permissions(
     db: Session = Depends(get_db),
     admin: User = Depends(require_roles(UserRole.ADMIN)),
 ):
-    staff = get_campus_staff(user_id, admin, db)
+    # Read-only view of any Staff or Kitchen Manager of the campus. Kitchen
+    # Managers have no assignments (their access is the role); changing
+    # permissions stays limited to active Staff (get_campus_staff).
+    member = get_campus_member(user_id, admin, db)
 
     return {
         "staff": {
-            "id": staff.id,
-            "full_name": staff.full_name,
-            "email": staff.email,
-            "is_active": staff.is_active,
+            "id": member.id,
+            "full_name": member.full_name,
+            "email": member.email,
+            "is_active": member.is_active,
+            "role": member.role.value,
         },
-        "permissions": get_active_staff_permissions(staff.id, db),
+        "permissions": get_active_staff_permissions(member.id, db) if member.role == UserRole.STAFF else [],
     }
 
 

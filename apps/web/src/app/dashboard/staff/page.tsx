@@ -1,17 +1,21 @@
+
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { SubmitEvent } from "react";
+import type { FormEvent } from "react";
 import {
-  History,
-  MousePointerClick,
+  Activity,
   ChefHat,
+  ChevronDown,
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
   ShieldCheck,
+  SlidersHorizontal,
   UserPlus,
   Users,
+  X,
 } from "lucide-react";
 
 import Alert from "@/components/ui/Alert";
@@ -22,27 +26,28 @@ import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import IconButton from "@/components/ui/IconButton";
 import Input from "@/components/ui/Input";
 import Modal from "@/components/ui/Modal";
+import Pagination from "@/components/ui/Pagination";
 import PageHeader from "@/components/ui/PageHeader";
-import SearchInput from "@/components/ui/SearchInput";
 import { EmptyState, Skeleton, Spinner } from "@/components/ui/States";
-import { Table, TBody, TD, TH, THead, TR } from "@/components/ui/Table";
 import { useToast } from "@/components/ui/Toast";
 import { cn } from "@/components/ui/cn";
 import { api } from "@/lib/api/client";
 import { ENDPOINTS } from "@/lib/api/endpoints";
+
+type UserRole = "STAFF" | "KITCHEN_MANAGER";
 
 type StaffMember = {
   id: number;
   full_name: string;
   email: string;
   is_active: boolean;
+  role?: string;
 };
 
 type Permission = {
   id: number;
   action: "CREATE" | "READ" | "UPDATE";
   permission_code: string;
-  // Whether an ADMIN may assign this permission to a STAFF user.
   assignable: boolean;
 };
 
@@ -61,8 +66,6 @@ type AssignedPermission = {
   module_name: string;
   module_code: string;
   assignable: boolean;
-  /** False for a kept assignment STAFF can never use (purchase orders are
-   * Admin and Kitchen Manager only). */
   effective?: boolean;
 };
 
@@ -71,12 +74,16 @@ type StaffDetail = {
   permissions: AssignedPermission[];
 };
 
-const ACTION_ORDER = ["READ", "CREATE", "UPDATE"] as const;
-
 const ACTION_LABELS: Record<string, string> = {
   READ: "View",
   CREATE: "Create",
   UPDATE: "Edit",
+};
+
+const ROLE_LABELS: Record<string, string> = {
+  STAFF: "Staff",
+  KITCHEN_MANAGER: "Kitchen Manager",
+  ADMIN: "Admin",
 };
 
 function getErrorMessage(error: unknown) {
@@ -85,15 +92,29 @@ function getErrorMessage(error: unknown) {
     : "Something went wrong. Please try again.";
 }
 
-function initials(name: string): string {
+function initials(name: string) {
   const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return "?";
+
+  if (!parts.length) return "?";
   if (parts.length === 1) return parts[0].charAt(0).toUpperCase();
-  return (parts[0].charAt(0) + parts[parts.length - 1].charAt(0)).toUpperCase();
+
+  return (
+    parts[0].charAt(0) +
+    parts[parts.length - 1].charAt(0)
+  ).toUpperCase();
+}
+
+function getRole(member: StaffMember): string {
+  return member.role?.toUpperCase() || "STAFF";
+}
+
+function getRoleLabel(role: string) {
+  return ROLE_LABELS[role] || role.replaceAll("_", " ");
 }
 
 function sameIds(a: number[], b: number[]) {
   if (a.length !== b.length) return false;
+
   const set = new Set(a);
   return b.every((id) => set.has(id));
 }
@@ -103,37 +124,47 @@ export default function StaffManagementPage() {
 
   const [staff, setStaff] = useState<StaffMember[]>([]);
   const [modules, setModules] = useState<PermissionModule[]>([]);
-  const [selectedStaffId, setSelectedStaffId] = useState<number | null>(null);
-  const [selectedPermissionIds, setSelectedPermissionIds] = useState<number[]>([]);
-  // What the server last reported, so unsaved edits can be detected.
-  const [savedPermissionIds, setSavedPermissionIds] = useState<number[]>([]);
-  // Older permissions that can no longer be assigned to staff. They are
-  // shown for information and kept unchanged when saving.
-  const [keptPermissions, setKeptPermissions] = useState<AssignedPermission[]>([]);
+
+  const [selectedStaffId, setSelectedStaffId] =
+    useState<number | null>(null);
+
+  const [selectedPermissionIds, setSelectedPermissionIds] =
+    useState<number[]>([]);
+
+  const [savedPermissionIds, setSavedPermissionIds] =
+    useState<number[]>([]);
+
+  const [keptPermissions, setKeptPermissions] =
+    useState<AssignedPermission[]>([]);
 
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [creating, setCreating] = useState(false);
+
   const [showCreateForm, setShowCreateForm] = useState(false);
-  const [pendingSwitch, setPendingSwitch] = useState<StaffMember | null>(null);
+  const [pendingSwitch, setPendingSwitch] =
+    useState<StaffMember | null>(null);
 
   const [query, setQuery] = useState("");
+  const [roleFilter, setRoleFilter] = useState("ALL");
+  const [statusFilter, setStatusFilter] = useState("ALL");
+
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [createRole, setCreateRole] = useState<UserRole>("STAFF");
+
   const [error, setError] = useState("");
   const [createError, setCreateError] = useState("");
-  // Which account type the Add form creates (27 Nov 2026: Admins add both).
-  const [createRole, setCreateRole] = useState<"STAFF" | "KITCHEN_MANAGER">("STAFF");
 
   const selectedStaff = useMemo(
-    () => staff.find((member) => member.id === selectedStaffId) ?? null,
+    () =>
+      staff.find((member) => member.id === selectedStaffId) ?? null,
     [staff, selectedStaffId]
   );
 
-  // Only permissions that may be assigned to staff are offered.
   const assignableModules = useMemo(
     () =>
       modules
@@ -147,15 +178,6 @@ export default function StaffManagementPage() {
     [modules]
   );
 
-  const matrixActions = useMemo(() => {
-    const present = new Set(
-      assignableModules.flatMap((module) =>
-        module.permissions.map((permission) => permission.action)
-      )
-    );
-    return ACTION_ORDER.filter((action) => present.has(action));
-  }, [assignableModules]);
-
   const assignableCount = assignableModules.reduce(
     (total, module) => total + module.permissions.length,
     0
@@ -165,13 +187,50 @@ export default function StaffManagementPage() {
     selectedStaff !== null &&
     !sameIds(selectedPermissionIds, savedPermissionIds);
 
+  const activeCount = staff.filter(
+    (member) => member.is_active
+  ).length;
+
+  const inactiveCount = staff.length - activeCount;
+
+  const managerCount = staff.filter(
+    (member) => getRole(member) === "KITCHEN_MANAGER"
+  ).length;
+
+  const staffCount = staff.filter(
+    (member) => getRole(member) === "STAFF"
+  ).length;
+
   const visibleStaff = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    if (!needle) return staff;
-    return staff.filter((member) =>
-      `${member.full_name} ${member.email}`.toLowerCase().includes(needle)
-    );
-  }, [staff, query]);
+
+    return staff.filter((member) => {
+      const matchesQuery =
+        !needle ||
+        `${member.full_name} ${member.email}`
+          .toLowerCase()
+          .includes(needle);
+
+      const matchesRole =
+        roleFilter === "ALL" ||
+        getRole(member) === roleFilter;
+
+      const matchesStatus =
+        statusFilter === "ALL" ||
+        (statusFilter === "ACTIVE" && member.is_active) ||
+        (statusFilter === "INACTIVE" && !member.is_active);
+
+      return matchesQuery && matchesRole && matchesStatus;
+    });
+  }, [staff, query, roleFilter, statusFilter]);
+
+  // Team list pagination; back to page 1 whenever search or filters change.
+  const filterKey = `${query}|${roleFilter}|${statusFilter}`;
+  const [pageState, setPageState] = useState({ key: "", page: 1 });
+  const [pageSize, setPageSize] = useState(10);
+  const pageCount = Math.max(1, Math.ceil(visibleStaff.length / pageSize));
+  const currentPage = Math.min(pageState.key === filterKey ? pageState.page : 1, pageCount);
+  const pagedStaff = visibleStaff.slice((currentPage - 1) * pageSize, currentPage * pageSize);
 
   const applyStaffDetail = (detail: StaffDetail) => {
     const assigned = detail.permissions
@@ -180,12 +239,14 @@ export default function StaffManagementPage() {
 
     setSelectedPermissionIds(assigned);
     setSavedPermissionIds(assigned);
+
     setKeptPermissions(
-      detail.permissions.filter((permission) => !permission.assignable)
+      detail.permissions.filter(
+        (permission) => !permission.assignable
+      )
     );
   };
 
-  // State is set only in promise callbacks, so this is safe in an effect.
   const fetchData = useCallback(() => {
     return Promise.all([
       api.get<StaffMember[]>(ENDPOINTS.staff),
@@ -235,13 +296,14 @@ export default function StaffManagementPage() {
     }
   };
 
-  /** Asks before discarding unsaved permission edits. */
   const requestSelect = (member: StaffMember) => {
     if (member.id === selectedStaffId) return;
+
     if (dirty) {
       setPendingSwitch(member);
       return;
     }
+
     void selectStaff(member);
   };
 
@@ -253,60 +315,72 @@ export default function StaffManagementPage() {
     );
   };
 
-  /** Turns every permission in a module on, or off if all are on. */
   const toggleModule = (module: PermissionModule) => {
-    const ids = module.permissions.map((permission) => permission.id);
+    const ids = module.permissions.map(
+      (permission) => permission.id
+    );
 
     setSelectedPermissionIds((current) => {
       const allOn = ids.every((id) => current.includes(id));
+
       return allOn
         ? current.filter((id) => !ids.includes(id))
         : [...new Set([...current, ...ids])];
     });
   };
 
-  const openCreateForm = (role: "STAFF" | "KITCHEN_MANAGER" = "STAFF") => {
-    setCreateRole(role);
+  const openCreateForm = () => {
     setFullName("");
     setEmail("");
     setPassword("");
+    setCreateRole("STAFF");
     setCreateError("");
     setShowCreateForm(true);
   };
 
-  const createStaff = async (event: SubmitEvent<HTMLFormElement>) => {
+  const createStaff = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+
     setCreating(true);
     setCreateError("");
 
     try {
-      const created = await api.post<StaffMember>(ENDPOINTS.createUser, {
-        full_name: fullName.trim(),
-        email: email.trim(),
-        password,
-        role: createRole,
-      });
+      const created = await api.post<StaffMember>(
+        ENDPOINTS.createUser,
+        {
+          full_name: fullName.trim(),
+          email: email.trim(),
+          password,
+          role: createRole,
+        }
+      );
 
       setFullName("");
       setEmail("");
       setPassword("");
       setShowCreateForm(false);
 
-      if (createRole === "KITCHEN_MANAGER") {
-        // Kitchen Managers hold every kitchen permission by role; there is
-        // nothing to assign here. They appear on User Accounts.
-        toast.success(`${created.full_name || "Kitchen Manager"} created as Kitchen Manager. They can sign in now.`);
-        return;
-      }
-
-      const updatedStaff = await api.get<StaffMember[]>(ENDPOINTS.staff);
-      setStaff(updatedStaff);
-
-      toast.success(
-        `${created.full_name || "Staff account"} created. Assign the permissions they need.`
+      const updatedStaff = await api.get<StaffMember[]>(
+        ENDPOINTS.staff
       );
 
-      await selectStaff(created);
+      setStaff(updatedStaff);
+
+      if (createRole === "KITCHEN_MANAGER") {
+        toast.success(
+          `${created.full_name || "Kitchen Manager"} created successfully.`
+        );
+      } else {
+        toast.success(
+          `${created.full_name || "Staff account"} created successfully.`
+        );
+
+        const newMember =
+          updatedStaff.find((member) => member.id === created.id) ||
+          created;
+
+        await selectStaff(newMember);
+      }
     } catch (err) {
       setCreateError(getErrorMessage(err));
     } finally {
@@ -341,7 +415,6 @@ export default function StaffManagementPage() {
       );
 
       applyStaffDetail(detail);
-
       toast.success("Staff permissions saved.");
     } catch (err) {
       setError(getErrorMessage(err));
@@ -358,30 +431,26 @@ export default function StaffManagementPage() {
     );
   };
 
+  const clearFilters = () => {
+    setQuery("");
+    setRoleFilter("ALL");
+    setStatusFilter("ALL");
+  };
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 pb-10">
       <PageHeader
         eyebrow="Administration"
         icon={Users}
-        title="Staff Management"
-        description="Create staff accounts and choose which modules each person can use."
+        title="User Management"
+        description="Manage your campus team, user roles and access permissions."
         actions={
-          <>
-            <Button
-              onClick={() => openCreateForm("STAFF")}
-              icon={<UserPlus size={16} aria-hidden />}
-            >
-              Add staff
-            </Button>
-            <Button
-              variant="secondary"
-              onClick={() => openCreateForm("KITCHEN_MANAGER")}
-              icon={<ChefHat size={16} aria-hidden />}
-              data-add-manager
-            >
-              Add Kitchen Manager
-            </Button>
-          </>
+          <Button
+            onClick={openCreateForm}
+            icon={<UserPlus size={17} aria-hidden />}
+          >
+            Add User
+          </Button>
         }
       />
 
@@ -391,326 +460,617 @@ export default function StaffManagementPage() {
         </Alert>
       )}
 
-      <div className="grid items-start gap-6 lg:grid-cols-[minmax(280px,340px)_minmax(0,1fr)]">
-        {/* Staff list */}
-        <Card className="overflow-hidden lg:sticky lg:top-20">
-          <CardHeader
-            title="Staff members"
-            subtitle={loading ? "Loading…" : `${staff.length} active accounts`}
-            icon={Users}
-            iconTone="brand"
-            action={
-              <IconButton
-                size="sm"
-                icon={
-                  <RefreshCw
-                    size={15}
-                    className={refreshing ? "animate-spin" : undefined}
-                  />
-                }
-                label="Refresh staff list"
-                disabled={loading || refreshing}
-                onClick={() => void loadData()}
-              />
-            }
-          />
+      {/* Summary cards */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        {[
+          {
+            label: "Total Users",
+            value: staff.length,
+            detail: "All campus accounts",
+            icon: Users,
+            iconClass: "text-brand-700",
+            iconBg: "bg-brand-50",
+          },
+          {
+            label: "Active Users",
+            value: activeCount,
+            detail: inactiveCount
+              ? `${inactiveCount} inactive`
+              : "Accounts enabled",
+            icon: Activity,
+            iconClass: "text-emerald-700",
+            iconBg: "bg-emerald-50",
+          },
+          {
+            label: "Staff Members",
+            value: staffCount,
+            detail: "Permission-based access",
+            icon: ShieldCheck,
+            iconClass: "text-blue-700",
+            iconBg: "bg-blue-50",
+          },
+          {
+            label: "Kitchen Managers",
+            value: managerCount,
+            detail: "Operational access",
+            icon: ChefHat,
+            iconClass: "text-amber-700",
+            iconBg: "bg-amber-50",
+          },
+        ].map((item) => {
+          const ItemIcon = item.icon;
 
-          {staff.length > 4 && (
-            <div className="border-b border-slate-100 px-4 py-3">
-              <SearchInput
-                value={query}
-                onChange={setQuery}
-                label="Search staff"
-                placeholder="Search by name or email…"
-              />
-            </div>
-          )}
-
-          {loading ? (
-            <div className="space-y-1 p-3" role="status" aria-label="Loading">
-              {Array.from({ length: 4 }, (_, index) => (
-                <div key={index} className="flex items-center gap-3 p-2">
-                  <Skeleton className="h-9 w-9 rounded-full" />
-                  <div className="flex-1 space-y-2">
-                    <Skeleton className="h-3.5 w-32" />
-                    <Skeleton className="h-3 w-44" />
-                  </div>
+          return (
+            <Card key={item.label} className="p-5">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <p className="text-sm font-medium text-slate-500">
+                    {item.label}
+                  </p>
+                  <p className="mt-2 text-3xl font-bold tracking-tight text-slate-900">
+                    {loading ? "—" : item.value}
+                  </p>
+                  <p className="mt-1 text-xs text-slate-400">
+                    {item.detail}
+                  </p>
                 </div>
-              ))}
+
+                <div className={cn("rounded-xl p-3", item.iconBg)}>
+                  <ItemIcon
+                    size={22}
+                    className={item.iconClass}
+                    aria-hidden
+                  />
+                </div>
+              </div>
+            </Card>
+          );
+        })}
+      </div>
+
+      {/* Main directory */}
+      <Card className="overflow-hidden">
+        <CardHeader
+          title="Team Members"
+          subtitle={
+            loading
+              ? "Loading user accounts..."
+              : `${visibleStaff.length} of ${staff.length} accounts`
+          }
+          icon={Users}
+          iconTone="brand"
+          action={
+            <IconButton
+              size="sm"
+              icon={
+                <RefreshCw
+                  size={16}
+                  className={refreshing ? "animate-spin" : undefined}
+                />
+              }
+              label="Refresh users"
+              disabled={loading || refreshing}
+              onClick={() => void loadData()}
+            />
+          }
+        />
+
+        {/* Search and filters */}
+        <div className="space-y-3 border-t border-slate-100 bg-slate-50/60 p-4">
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
+            <div className="relative min-w-0 flex-1">
+              <Search
+                size={17}
+                className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
+              />
+              <input
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="Search by name or email..."
+                aria-label="Search users"
+                className="h-11 w-full rounded-xl border border-slate-200 bg-white pl-10 pr-4 text-sm text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-brand-500 focus:ring-4 focus:ring-brand-500/10"
+              />
             </div>
-          ) : staff.length === 0 ? (
-            <EmptyState
-              compact
-              icon={Users}
-              title="No staff accounts yet"
-              description="Add the first staff account to start assigning access."
-              action={
+
+            <div className="flex flex-wrap gap-2">
+              <div className="relative">
+                <select
+                  value={roleFilter}
+                  onChange={(event) => setRoleFilter(event.target.value)}
+                  aria-label="Filter by role"
+                  className="h-11 appearance-none rounded-xl border border-slate-200 bg-white py-2 pl-3 pr-9 text-sm font-medium text-slate-700 outline-none focus:border-brand-500"
+                >
+                  <option value="ALL">All roles</option>
+                  <option value="STAFF">Staff</option>
+                  <option value="KITCHEN_MANAGER">Kitchen Manager</option>
+                </select>
+                <ChevronDown
+                  size={15}
+                  className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-slate-400"
+                />
+              </div>
+
+              <div className="relative">
+                <select
+                  value={statusFilter}
+                  onChange={(event) => setStatusFilter(event.target.value)}
+                  aria-label="Filter by status"
+                  className="h-11 appearance-none rounded-xl border border-slate-200 bg-white py-2 pl-3 pr-9 text-sm font-medium text-slate-700 outline-none focus:border-brand-500"
+                >
+                  <option value="ALL">All statuses</option>
+                  <option value="ACTIVE">Active</option>
+                  <option value="INACTIVE">Inactive</option>
+                </select>
+                <ChevronDown
+                  size={15}
+                  className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-slate-400"
+                />
+              </div>
+
+              {(query || roleFilter !== "ALL" || statusFilter !== "ALL") && (
                 <Button
                   size="sm"
-                  onClick={() => openCreateForm("STAFF")}
-                  icon={<UserPlus size={14} aria-hidden />}
+                  variant="ghost"
+                  onClick={clearFilters}
+                  icon={<X size={15} />}
                 >
-                  Add staff
+                  Clear
                 </Button>
-              }
-            />
-          ) : visibleStaff.length === 0 ? (
-            <EmptyState
-              compact
-              title="No matching staff"
-              description={`Nobody matches “${query.trim()}”.`}
-            />
-          ) : (
-            <ul className="max-h-[60vh] space-y-0.5 overflow-y-auto p-2 lg:max-h-[calc(100vh-14rem)]">
-              {visibleStaff.map((member) => {
-                const selected = selectedStaffId === member.id;
+              )}
+            </div>
+          </div>
 
-                return (
-                  <li key={member.id}>
-                    <button
-                      type="button"
-                      onClick={() => requestSelect(member)}
-                      aria-pressed={selected}
-                      className={cn(
-                        "flex w-full items-center gap-3 rounded-lg p-2.5 text-left transition-colors",
-                        selected
-                          ? "bg-brand-50 ring-1 ring-brand-200"
-                          : "hover:bg-slate-50"
-                      )}
-                    >
-                      <span
-                        aria-hidden
-                        className={cn(
-                          "flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-bold",
-                          selected
-                            ? "bg-brand-600 text-white"
-                            : "bg-slate-100 text-slate-600"
-                        )}
-                      >
-                        {initials(member.full_name)}
-                      </span>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+            <SlidersHorizontal size={14} />
+            <span>Quick filters:</span>
+            <button
+              type="button"
+              onClick={() => {
+                setRoleFilter("ALL");
+                setStatusFilter("ACTIVE");
+              }}
+              className="rounded-full border border-slate-200 bg-white px-3 py-1.5 font-medium transition hover:border-brand-300 hover:text-brand-700"
+            >
+              Active users
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setRoleFilter("STAFF");
+                setStatusFilter("ALL");
+              }}
+              className="rounded-full border border-slate-200 bg-white px-3 py-1.5 font-medium transition hover:border-brand-300 hover:text-brand-700"
+            >
+              Staff
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setRoleFilter("KITCHEN_MANAGER");
+                setStatusFilter("ALL");
+              }}
+              className="rounded-full border border-slate-200 bg-white px-3 py-1.5 font-medium transition hover:border-brand-300 hover:text-brand-700"
+            >
+              Kitchen Managers
+            </button>
+          </div>
+        </div>
 
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate text-sm font-semibold text-slate-900">
-                          {member.full_name}
-                        </span>
-                        <span className="block truncate text-xs text-slate-500">
-                          {member.email}
-                        </span>
-                      </span>
-
-                      <Badge tone={member.is_active ? "success" : "neutral"} dot>
-                        {member.is_active ? "Active" : "Inactive"}
-                      </Badge>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </Card>
-
-        {/* Permission matrix */}
-        <Card className="overflow-hidden">
-          <CardHeader
-            title={
-              selectedStaff ? `Access for ${selectedStaff.full_name}` : "Module access"
-            }
-            subtitle={
-              selectedStaff
-                ? selectedStaff.email
-                : "Choose a staff member to manage their access"
-            }
-            icon={ShieldCheck}
-            iconTone="brand"
+        {/* User list */}
+        {loading ? (
+          <div className="space-y-3 p-5" role="status">
+            {Array.from({ length: 5 }, (_, index) => (
+              <Skeleton key={index} className="h-16 w-full" />
+            ))}
+          </div>
+        ) : staff.length === 0 ? (
+          <EmptyState
+            icon={Users}
+            title="No users yet"
+            description="Create your first user account to get started."
             action={
-              selectedStaff && !detailLoading ? (
-                <div className="flex items-center gap-2">
-                  {dirty && (
-                    <Badge tone="warning" dot>
-                      Unsaved changes
-                    </Badge>
-                  )}
-                  <Badge tone="neutral">
-                    {selectedPermissionIds.length} of {assignableCount} selected
-                  </Badge>
-                </div>
-              ) : undefined
+              <Button
+                onClick={openCreateForm}
+                icon={<UserPlus size={16} />}
+              >
+                Add User
+              </Button>
             }
           />
+        ) : visibleStaff.length === 0 ? (
+          <EmptyState
+            icon={Search}
+            title="No matching users"
+            description="Try changing your search or filters."
+          />
+        ) : (
+          <div className="divide-y divide-slate-100">
+            {pagedStaff.map((member) => {
+              const selected = selectedStaffId === member.id;
+              const role = getRole(member);
+              const isManager = role === "KITCHEN_MANAGER";
 
-          {!selectedStaff ? (
-            <EmptyState
-              icon={MousePointerClick}
-              title="No staff member selected"
-              description="Select someone from the staff list to view and change the modules they can use."
-            />
-          ) : detailLoading ? (
-            <Spinner label="Loading permissions…" className="py-16" />
-          ) : (
-            <>
-              <div className="space-y-5 p-5">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <p className="text-sm text-slate-500">
-                    Only permissions that may be assigned to staff are listed.
-                  </p>
-
-                  <div className="flex gap-1">
-                    <Button variant="ghost" size="sm" onClick={selectAllPermissions}>
-                      Select all
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => setSelectedPermissionIds([])}
+              return (
+                <div
+                  key={member.id}
+                  className={cn(
+                    "flex flex-col gap-4 px-5 py-4 transition sm:flex-row sm:items-center sm:justify-between",
+                    selected
+                      ? "bg-brand-50/60"
+                      : "bg-white hover:bg-slate-50/70"
+                  )}
+                >
+                  <div className="flex min-w-0 items-center gap-3">
+                    <div
+                      className={cn(
+                        "flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl text-sm font-bold",
+                        isManager
+                          ? "bg-amber-100 text-amber-800"
+                          : "bg-brand-100 text-brand-800"
+                      )}
                     >
-                      Clear all
+                      {initials(member.full_name)}
+                    </div>
+
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="truncate font-semibold text-slate-900">
+                          {member.full_name}
+                        </p>
+                        <Badge
+                          tone={isManager ? "warning" : "neutral"}
+                        >
+                          {getRoleLabel(role)}
+                        </Badge>
+                      </div>
+                      <p className="mt-1 truncate text-sm text-slate-500">
+                        {member.email}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 sm:justify-end">
+                    <Badge
+                      tone={member.is_active ? "success" : "neutral"}
+                      dot
+                    >
+                      {member.is_active ? "Active" : "Inactive"}
+                    </Badge>
+
+                    <Button
+                      size="sm"
+                      variant={selected ? "secondary" : "ghost"}
+                      onClick={() => requestSelect(member)}
+                    >
+                      {selected ? "Selected" : "Manage access"}
                     </Button>
                   </div>
                 </div>
+              );
+            })}
+          </div>
+        )}
+        {!loading && visibleStaff.length > 0 && (
+          <Pagination
+            page={currentPage}
+            pageCount={pageCount}
+            total={visibleStaff.length}
+            pageSize={pageSize}
+            noun="accounts"
+            pageSizeOptions={[10, 25, 50]}
+            onPageChange={(next) => setPageState({ key: filterKey, page: next })}
+            onPageSizeChange={(size) => {
+              setPageSize(size);
+              setPageState({ key: filterKey, page: 1 });
+            }}
+          />
+        )}
+      </Card>
 
-                {keptPermissions.length > 0 && (
-                  <Alert tone="warning" title="Older permissions kept until cleanup">
-                    <p>
-                      These can no longer be assigned to staff. Saving leaves
-                      them unchanged.
-                    </p>
-                    {keptPermissions.some((permission) => permission.effective === false) && (
-                      <p className="mt-1">
-                        Those marked “no effect” are purchase-order permissions: purchase
-                        orders are handled by Admins and Kitchen Managers only, so they give
-                        this person no access. They are kept as a record.
-                      </p>
-                    )}
-                    <ul className="mt-2 flex flex-wrap gap-1.5">
-                      {keptPermissions.map((permission) => (
-                        <li key={permission.id}>
-                          <Badge tone={permission.effective === false ? "neutral" : "warning"}>
-                            <History size={11} aria-hidden />
-                            {permission.module_name} · {permission.action}
-                            {permission.effective === false && " · no effect"}
-                          </Badge>
-                        </li>
-                      ))}
-                    </ul>
-                  </Alert>
-                )}
+      {/* Kitchen Manager information */}
+      <Card className="overflow-hidden">
+        <div className="flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-start gap-3">
+            <div className="rounded-xl bg-amber-50 p-3">
+              <ChefHat size={22} className="text-amber-700" />
+            </div>
+            <div>
+              <h2 className="font-semibold text-slate-900">
+                Kitchen Manager Role
+              </h2>
+              <p className="mt-1 max-w-3xl text-sm leading-6 text-slate-500">
+                Kitchen Managers have operational access to kitchen
+                activities, inventory, purchasing and supplier payments.
+                They cannot create users, manage permissions or delete
+                stock-added items.
+              </p>
+            </div>
+          </div>
+          <Badge tone="success">Operational access</Badge>
+        </div>
 
-                <div className="overflow-hidden rounded-lg border border-slate-200">
-                  <Table>
-                    <THead>
-                      <tr>
-                        <TH>Module</TH>
-                        {matrixActions.map((action) => (
-                          <TH key={action} align="center" className="w-24">
-                            {ACTION_LABELS[action] ?? action}
-                          </TH>
-                        ))}
-                        <TH align="center" className="w-20">
-                          All
-                        </TH>
-                      </tr>
-                    </THead>
-                    <TBody>
-                      {assignableModules.map((module) => {
-                        const ids = module.permissions.map((p) => p.id);
-                        const onCount = ids.filter((id) =>
-                          selectedPermissionIds.includes(id)
-                        ).length;
+        <div className="grid gap-3 border-t border-slate-100 bg-slate-50/60 p-5 sm:grid-cols-2">
+          <div className="rounded-xl border border-emerald-100 bg-white p-4">
+            <p className="text-sm font-semibold text-emerald-700">
+              Allowed
+            </p>
+            <p className="mt-2 text-sm leading-6 text-slate-600">
+              Dashboard, headcount, inventory, stock additions and edits,
+              purchase orders, suppliers, supplier payments, goods
+              receipts, consumption, outsourced food, menus, tasks and
+              audit logs.
+            </p>
+          </div>
 
-                        return (
-                          <TR key={module.id}>
-                            <TD className="font-medium text-slate-900">
-                              {module.name}
-                            </TD>
+          <div className="rounded-xl border border-red-100 bg-white p-4">
+            <p className="text-sm font-semibold text-red-700">
+              Restricted
+            </p>
+            <p className="mt-2 text-sm leading-6 text-slate-600">
+              Creating Staff or Kitchen Manager accounts, changing Staff
+              permissions and deleting stock-added items.
+            </p>
+          </div>
+        </div>
+      </Card>
 
-                            {matrixActions.map((action) => {
-                              const permission = module.permissions.find(
-                                (p) => p.action === action
-                              );
+      {/* Permission editor */}
+      <Card className="overflow-hidden">
+        <CardHeader
+          title={
+            selectedStaff
+              ? `Access Control`
+              : "Permission Management"
+          }
+          subtitle={
+            selectedStaff
+              ? `Configure permissions for ${selectedStaff.full_name}`
+              : "Select a Staff account to configure its module access."
+          }
+          icon={ShieldCheck}
+          iconTone="brand"
+          action={
+            selectedStaff && !detailLoading ? (
+              <Badge tone={dirty ? "warning" : "success"} dot>
+                {dirty ? "Unsaved changes" : "Saved"}
+              </Badge>
+            ) : undefined
+          }
+        />
 
-                              return (
-                                <TD key={action} align="center">
-                                  {permission ? (
-                                    <input
-                                      type="checkbox"
-                                      checked={selectedPermissionIds.includes(
-                                        permission.id
-                                      )}
-                                      onChange={() =>
-                                        togglePermission(permission.id)
-                                      }
-                                      aria-label={`${ACTION_LABELS[action] ?? action} ${module.name}`}
-                                      className="h-4 w-4 cursor-pointer rounded border-slate-300 accent-brand-600"
-                                    />
-                                  ) : (
-                                    <span
-                                      className="text-slate-300"
-                                      aria-label="Not available"
-                                    >
-                                      —
-                                    </span>
-                                  )}
-                                </TD>
-                              );
-                            })}
-
-                            <TD align="center">
-                              <input
-                                type="checkbox"
-                                checked={onCount === ids.length}
-                                ref={(element) => {
-                                  if (element) {
-                                    element.indeterminate =
-                                      onCount > 0 && onCount < ids.length;
-                                  }
-                                }}
-                                onChange={() => toggleModule(module)}
-                                aria-label={`All ${module.name} permissions`}
-                                className="h-4 w-4 cursor-pointer rounded border-slate-300 accent-brand-600"
-                              />
-                            </TD>
-                          </TR>
-                        );
-                      })}
-                    </TBody>
-                  </Table>
+        {!selectedStaff ? (
+          <div className="px-5 py-10">
+            <EmptyState
+              icon={ShieldCheck}
+              title="Select a Staff member"
+              description="Choose a Staff account from the directory above to manage its access."
+            />
+          </div>
+        ) : getRole(selectedStaff) !== "STAFF" ? (
+          <div className="p-5">
+            <Alert tone="info">
+              Kitchen Managers receive operational access through their
+              role. Staff permission assignment is not available for this
+              account.
+            </Alert>
+          </div>
+        ) : !selectedStaff.is_active ? (
+          <div className="p-5" data-inactive-notice>
+            <Alert tone="info">
+              This account is inactive. Reactivate it on User Accounts before
+              changing its permissions; its earlier permissions are kept.
+            </Alert>
+          </div>
+        ) : detailLoading ? (
+          <Spinner label="Loading permissions..." className="py-16" />
+        ) : (
+          <>
+            <div className="flex flex-col gap-3 border-b border-slate-100 bg-slate-50/60 p-5 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-center gap-3">
+                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-100 text-sm font-bold text-brand-800">
+                  {initials(selectedStaff.full_name)}
+                </div>
+                <div>
+                  <p className="font-semibold text-slate-900">
+                    {selectedStaff.full_name}
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    {selectedPermissionIds.length} of {assignableCount}{" "}
+                    permissions enabled
+                  </p>
                 </div>
               </div>
 
-              <div className="flex flex-col-reverse gap-2 border-t border-slate-100 bg-slate-50/70 px-5 py-4 sm:flex-row sm:items-center sm:justify-end">
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={selectAllPermissions}
+                >
+                  Select all
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setSelectedPermissionIds([])}
+                >
+                  Clear all
+                </Button>
+              </div>
+            </div>
+
+            <div className="space-y-4 p-5">
+              {keptPermissions.length > 0 && (
+                <Alert
+                  tone="warning"
+                  title="Older permissions retained"
+                >
+                  <p>
+                    These permissions are no longer assignable. Saving
+                    will leave them unchanged.
+                  </p>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    {keptPermissions.map((permission) => (
+                      <Badge
+                        key={permission.id}
+                        tone={
+                          permission.effective === false
+                            ? "neutral"
+                            : "warning"
+                        }
+                      >
+                        {permission.module_name} · {permission.action}
+                      </Badge>
+                    ))}
+                  </div>
+                </Alert>
+              )}
+
+              {assignableModules.length === 0 ? (
+                <EmptyState
+                  icon={ShieldCheck}
+                  title="No assignable permissions"
+                  description="There are currently no permissions available to assign."
+                />
+              ) : (
+                <div className="grid gap-4 xl:grid-cols-2">
+                  {assignableModules.map((module) => {
+                    const ids = module.permissions.map(
+                      (permission) => permission.id
+                    );
+
+                    const onCount = ids.filter((id) =>
+                      selectedPermissionIds.includes(id)
+                    ).length;
+
+                    const allOn = onCount === ids.length;
+
+                    return (
+                      <div
+                        key={module.id}
+                        className="overflow-hidden rounded-2xl border border-slate-200 bg-white"
+                      >
+                        <div className="flex items-center justify-between gap-3 border-b border-slate-100 bg-slate-50/70 px-4 py-3">
+                          <div>
+                            <h3 className="font-semibold text-slate-900">
+                              {module.name}
+                            </h3>
+                            <p className="mt-0.5 text-xs text-slate-500">
+                              {onCount} of {ids.length} permissions enabled
+                            </p>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => toggleModule(module)}
+                            className={cn(
+                              "rounded-lg border px-3 py-1.5 text-xs font-semibold transition",
+                              allOn
+                                ? "border-brand-200 bg-brand-50 text-brand-700"
+                                : "border-slate-200 bg-white text-slate-600 hover:border-brand-300"
+                            )}
+                          >
+                            {allOn ? "Clear all" : "Enable all"}
+                          </button>
+                        </div>
+
+                        <div className="divide-y divide-slate-100">
+                          {module.permissions.map((permission) => {
+                            const checked =
+                              selectedPermissionIds.includes(permission.id);
+
+                            const action = permission.action;
+
+                            return (
+                              <label
+                                key={permission.id}
+                                className="flex cursor-pointer items-center justify-between gap-3 px-4 py-3 transition hover:bg-slate-50"
+                              >
+                                <div>
+                                  <p className="text-sm font-medium text-slate-800">
+                                    {ACTION_LABELS[action] || action}
+                                  </p>
+                                  <p className="mt-0.5 text-xs text-slate-400">
+                                    {permission.permission_code}
+                                  </p>
+                                </div>
+
+                                <span
+                                  className={cn(
+                                    "flex h-6 w-11 shrink-0 items-center rounded-full p-1 transition",
+                                    checked
+                                      ? "bg-brand-600"
+                                      : "bg-slate-200"
+                                  )}
+                                >
+                                  <span
+                                    className={cn(
+                                      "h-4 w-4 rounded-full bg-white shadow-sm transition-transform",
+                                      checked && "translate-x-5"
+                                    )}
+                                  />
+                                </span>
+
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() =>
+                                    togglePermission(permission.id)
+                                  }
+                                  className="sr-only"
+                                  aria-label={`${ACTION_LABELS[action] || action} ${module.name}`}
+                                />
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-col-reverse gap-2 border-t border-slate-100 bg-slate-50/70 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+              <p className="text-xs text-slate-500">
+                Changes take effect after saving.
+              </p>
+
+              <div className="flex flex-col-reverse gap-2 sm:flex-row">
                 <Button
                   variant="secondary"
-                  onClick={() => setSelectedPermissionIds(savedPermissionIds)}
+                  onClick={() =>
+                    setSelectedPermissionIds(savedPermissionIds)
+                  }
                   disabled={!dirty || saving}
-                  icon={<RotateCcw size={15} aria-hidden />}
+                  icon={<RotateCcw size={15} />}
                 >
-                  Discard changes
+                  Discard
                 </Button>
+
                 <Button
                   onClick={() => void savePermissions()}
                   loading={saving}
                   disabled={!dirty}
-                  icon={<Save size={15} aria-hidden />}
+                  icon={<Save size={15} />}
                 >
                   Save permissions
                 </Button>
               </div>
-            </>
-          )}
-        </Card>
-      </div>
+            </div>
+          </>
+        )}
+      </Card>
 
+      {/* Add User modal */}
       <Modal
         open={showCreateForm}
         onClose={() => {
           if (!creating) setShowCreateForm(false);
         }}
         dismissible={!creating}
-        title={createRole === "KITCHEN_MANAGER" ? "Add Kitchen Manager account" : "Add staff account"}
-        description={createRole === "KITCHEN_MANAGER"
-          ? "Kitchen Managers run every kitchen operation on this campus but cannot manage users or permissions."
-          : "New accounts get the Staff role and no module access until you assign it."}
+        title="Create User Account"
+        description="Add a new team member and choose their role."
         footer={
           <>
             <Button
@@ -720,62 +1080,146 @@ export default function StaffManagementPage() {
             >
               Cancel
             </Button>
-            <Button type="submit" form="create-staff-form" loading={creating}>
+            <Button
+              type="submit"
+              form="create-user-form"
+              loading={creating}
+              icon={<UserPlus size={16} />}
+            >
               Create account
             </Button>
           </>
         }
       >
         <form
-          id="create-staff-form"
+          id="create-user-form"
           onSubmit={createStaff}
           className="space-y-5"
         >
-          {createError && <Alert tone="error">{createError}</Alert>}
+          {createError && (
+            <Alert tone="error">
+              {createError}
+            </Alert>
+          )}
 
-          <Input
-            label="Full name"
-            value={fullName}
-            onChange={(event) => setFullName(event.target.value)}
-            placeholder="e.g. Priya Nair"
-            autoComplete="off"
-            minLength={2}
-            maxLength={150}
-            required
-            data-autofocus
-          />
+          <div className="rounded-2xl border border-brand-100 bg-brand-50/60 p-4">
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-white text-brand-700 shadow-sm">
+                <Users size={20} />
+              </div>
+              <div>
+                <p className="text-sm font-semibold text-slate-900">
+                  New campus user
+                </p>
+                <p className="text-xs text-slate-500">
+                  Account details and role assignment
+                </p>
+              </div>
+            </div>
+          </div>
 
-          <Input
-            label="Email address"
-            type="email"
-            value={email}
-            onChange={(event) => setEmail(event.target.value)}
-            placeholder="name@example.com"
-            autoComplete="off"
-            required
-          />
+          <div>
+            <label
+              htmlFor="create-user-role"
+              className="mb-2 block text-sm font-semibold text-slate-700"
+            >
+              Assign role
+            </label>
 
-          <Input
-            label="Temporary password"
-            type="password"
-            value={password}
-            onChange={(event) => setPassword(event.target.value)}
-            hint="At least 8 characters. Share it with the person securely."
-            autoComplete="new-password"
-            minLength={8}
-            required
-          />
+            <div className="relative">
+              <select
+                id="create-user-role"
+                value={createRole}
+                onChange={(event) =>
+                  setCreateRole(event.target.value as UserRole)
+                }
+                className="h-12 w-full appearance-none rounded-xl border border-slate-200 bg-white px-4 pr-10 text-sm font-medium text-slate-800 outline-none transition focus:border-brand-500 focus:ring-4 focus:ring-brand-500/10"
+              >
+                <option value="STAFF">Staff</option>
+                <option value="KITCHEN_MANAGER">
+                  Kitchen Manager
+                </option>
+              </select>
+              <ChevronDown
+                size={17}
+                className="pointer-events-none absolute right-4 top-1/2 -translate-y-1/2 text-slate-400"
+              />
+            </div>
+
+            <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
+              {createRole === "STAFF" ? (
+                <div className="flex items-start gap-2">
+                  <ShieldCheck
+                    size={17}
+                    className="mt-0.5 shrink-0 text-brand-700"
+                  />
+                  <p className="text-xs leading-5 text-slate-600">
+                    Staff members receive only the module permissions
+                    assigned by Admin. You can configure their access
+                    after creating the account.
+                  </p>
+                </div>
+              ) : (
+                <div className="flex items-start gap-2">
+                  <ChefHat
+                    size={17}
+                    className="mt-0.5 shrink-0 text-amber-700"
+                  />
+                  <p className="text-xs leading-5 text-slate-600">
+                    Kitchen Managers receive operational access. They
+                    cannot create users, manage permissions or delete
+                    stock-added items.
+                  </p>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="space-y-4">
+            <Input
+              label="Full name"
+              value={fullName}
+              onChange={(event) => setFullName(event.target.value)}
+              placeholder="Enter full name"
+              autoComplete="off"
+              minLength={2}
+              maxLength={150}
+              required
+            />
+
+            <Input
+              label="Email address"
+              type="email"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+              placeholder="name@example.com"
+              autoComplete="off"
+              required
+            />
+
+            <Input
+              label="Temporary password"
+              type="password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              hint="At least 8 characters. Share it securely with the user."
+              autoComplete="new-password"
+              minLength={8}
+              required
+            />
+          </div>
         </form>
       </Modal>
 
+      {/* Unsaved changes confirmation */}
       <ConfirmDialog
         open={pendingSwitch !== null}
         tone="warning"
         title="Discard unsaved changes?"
         description={
           <>
-            You changed {selectedStaff?.full_name ?? "this person"}&apos;s
-            access without saving. Switching to{" "}
+            You changed {selectedStaff?.full_name ?? "this user's"} access
+            without saving. Switching to{" "}
             <strong className="font-semibold text-slate-800">
               {pendingSwitch?.full_name}
             </strong>{" "}
@@ -786,6 +1230,7 @@ export default function StaffManagementPage() {
         onConfirm={() => {
           const member = pendingSwitch;
           setPendingSwitch(null);
+
           if (member) void selectStaff(member);
         }}
         onCancel={() => setPendingSwitch(null)}
