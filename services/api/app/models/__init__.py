@@ -151,3 +151,7 @@ __all__ += ["Organization", "PlatformAuditLog", "CampusIntegration", "ErpSyncRun
 from app.models.tasks import StaffTask  # noqa: E402
 
 __all__ += ["StaffTask"]
+
+from app.models.daily_menus import DailyMenu  # noqa: E402
+
+__all__ += ["DailyMenu"]

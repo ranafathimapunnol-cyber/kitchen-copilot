@@ -51,7 +51,7 @@ export default function ItemsResourcePage({ config }: { config: ResourceConfig }
   );
 }
 
-function KindModal({ target, onClose }: { target: Target; onClose: () => void }) {
+export function KindModal({ target, onClose }: { target: Target; onClose: () => void }) {
   const toast = useToast();
   const [kind, setKind] = useState<string>(target.kind ?? "");
   const [busy, setBusy] = useState(false);

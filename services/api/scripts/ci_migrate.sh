@@ -8,6 +8,7 @@
 #   d5e8f0b2a314 (M1) needs KC_AUTHORIZE_M1=d5e8f0b2a314
 #   e2b7c4d9a5f1 (M2) needs KC_AUTHORIZE_MIGRATION=e2b7c4d9a5f1
 #   a7d3e9b1c4f2 (M3) needs KC_AUTHORIZE_MIGRATION=a7d3e9b1c4f2
+#   c3e8a5f1b7d9 (M4) needs KC_AUTHORIZE_MIGRATION=c3e8a5f1b7d9
 # M2 and M3 share one variable that must equal the revision being applied,
 # so no single "alembic upgrade head" can pass both. This script first proves
 # the guards still refuse, then applies each guarded revision on its own with
@@ -87,6 +88,10 @@ expect_refusal "M3 with M2's value" env KC_AUTHORIZE_MIGRATION=e2b7c4d9a5f1 alem
 
 # 2. Authorized, one guarded revision at a time, then any later unguarded ones.
 KC_AUTHORIZE_MIGRATION=a7d3e9b1c4f2 alembic upgrade a7d3e9b1c4f2
+expect_refusal "M4 without KC_AUTHORIZE_MIGRATION" alembic upgrade c3e8a5f1b7d9
+expect_refusal "M4 with M3's value" env KC_AUTHORIZE_MIGRATION=a7d3e9b1c4f2 alembic upgrade c3e8a5f1b7d9
+[ "$(current)" = "a7d3e9b1c4f2" ] || { echo "FAIL: revision moved after a refused M4" >&2; exit 1; }
+KC_AUTHORIZE_MIGRATION=c3e8a5f1b7d9 alembic upgrade c3e8a5f1b7d9
 alembic upgrade head
 
 head=$(alembic heads | awk '{print $1}' | head -1)

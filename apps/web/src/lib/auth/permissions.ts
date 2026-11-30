@@ -88,6 +88,18 @@ const PATH_PERMISSIONS: Record<string, string | string[]> = {
   // Stage 10: the audit viewer (ADMIN and KITCHEN_MANAGER hold audit.read;
   // it is never STAFF-assignable).
   "/dashboard/audit": "audit.read",
+
+  // Navigation redesign (30 Nov 2026): the simplified screens use the same
+  // codes as the detailed ones. Recording a purchase also needs
+  // purchase_bill.create plus goods_receipt.create (or inventory.create);
+  // posting consumption also needs consumption.update. The pages and the API
+  // check those.
+  "/dashboard/supplier-directory": "inventory.read",
+  "/dashboard/purchases": "purchase_bill.read",
+  "/dashboard/menu": "menu.read",
+  "/dashboard/consumption": "consumption.create",
+  "/dashboard/cost-tracking": "purchase_bill.read",
+  "/dashboard/price-analysis": "purchase_bill.read",
 };
 
 // Pages decided by role, not by an assignable code. Opening stock is

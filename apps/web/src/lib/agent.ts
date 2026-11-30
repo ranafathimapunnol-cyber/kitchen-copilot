@@ -92,7 +92,7 @@ export type Suggestion = { text: string; workflow: WorkflowId };
 /** The topic of a screen, for the panel's "Viewing …" line and suggestions. */
 const PAGE_TOPICS: { prefixes: string[]; topic: string; suggestions: Suggestion[] }[] = [
   {
-    prefixes: ["/dashboard/stock", "/dashboard/items", "/dashboard/opening-stock", "/dashboard/kitchen-issues", "/dashboard/waste-tracking"],
+    prefixes: ["/dashboard/stock", "/dashboard/items", "/dashboard/opening-stock", "/dashboard/kitchen-issues", "/dashboard/waste-tracking", "/dashboard/consumption", "/dashboard/categories"],
     topic: "stock",
     suggestions: [
       { text: "What needs attention on this screen?", workflow: "attention" },
@@ -100,7 +100,7 @@ const PAGE_TOPICS: { prefixes: string[]; topic: string; suggestions: Suggestion[
     ],
   },
   {
-    prefixes: ["/dashboard/purchase-orders", "/dashboard/receipts", "/dashboard/supplier", "/dashboard/purchase-payment-report"],
+    prefixes: ["/dashboard/purchase-orders", "/dashboard/receipts", "/dashboard/supplier", "/dashboard/purchase-payment-report", "/dashboard/purchases"],
     topic: "purchasing",
     suggestions: [
       { text: "What needs attention on this screen?", workflow: "attention" },
@@ -109,7 +109,7 @@ const PAGE_TOPICS: { prefixes: string[]; topic: string; suggestions: Suggestion[
     ],
   },
   {
-    prefixes: ["/dashboard/meals", "/dashboard/meal-plans", "/dashboard/meal-sessions", "/dashboard/menus", "/dashboard/menu-main-items", "/dashboard/portion-standards", "/dashboard/outsourced-food"],
+    prefixes: ["/dashboard/meals", "/dashboard/meal-plans", "/dashboard/meal-sessions", "/dashboard/menus", "/dashboard/menu-main-items", "/dashboard/portion-standards", "/dashboard/outsourced-food", "/dashboard/menu"],
     topic: "meals and planning",
     suggestions: [
       { text: "What needs attention on this screen?", workflow: "attention" },
@@ -117,7 +117,7 @@ const PAGE_TOPICS: { prefixes: string[]; topic: string; suggestions: Suggestion[
     ],
   },
   {
-    prefixes: ["/dashboard/analytics", "/dashboard/reports"],
+    prefixes: ["/dashboard/analytics", "/dashboard/reports", "/dashboard/cost-tracking", "/dashboard/price-analysis"],
     topic: "spending and reports",
     suggestions: [
       { text: "Why did food spending go up this month compared with last month?", workflow: "explain_spending" },

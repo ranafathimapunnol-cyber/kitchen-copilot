@@ -4,17 +4,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { ElementType } from "react";
 import { useRouter } from "next/navigation";
 import {
-  CalendarRange,
-  ClipboardCheck,
-  ClipboardList,
+  BookOpen,
   CookingPot,
   CornerDownLeft,
-  FileText,
+  ListPlus,
   Palette,
-  PackageCheck,
   Search,
-  Soup,
-  UtensilsCrossed,
+  ShoppingCart,
 } from "lucide-react";
 
 import { canAccessPath } from "@/lib/auth/permissions";
@@ -33,14 +29,11 @@ type Command = {
 
 /** Quick "new …" actions; each is shown only when its page is allowed. */
 const CREATE: { label: string; href: string; icon: ElementType }[] = [
-  { label: "Record a meal", href: "/dashboard/meals/new", icon: UtensilsCrossed },
-  { label: "New supplier bill", href: "/dashboard/supplier-bills/new", icon: FileText },
-  { label: "New goods receipt", href: "/dashboard/receipts/new", icon: PackageCheck },
-  { label: "New purchase order", href: "/dashboard/purchase-orders/new", icon: ClipboardList },
-  { label: "New kitchen issue", href: "/dashboard/kitchen-issues/new", icon: CookingPot },
-  { label: "Record a stock count", href: "/dashboard/stock-counts/new", icon: ClipboardCheck },
-  { label: "New meal plan", href: "/dashboard/meal-plans/new", icon: CalendarRange },
-  { label: "New outsourced order", href: "/dashboard/outsourced-food/new", icon: Soup },
+  // Navigation redesign (30 Nov 2026): the simplified screens only.
+  { label: "Record a purchase", href: "/dashboard/purchases", icon: ShoppingCart },
+  { label: "Record consumption (single item)", href: "/dashboard/consumption/single", icon: CookingPot },
+  { label: "Record consumption (bulk)", href: "/dashboard/consumption/bulk", icon: ListPlus },
+  { label: "Add a menu", href: "/dashboard/menu", icon: BookOpen },
 ];
 
 /**

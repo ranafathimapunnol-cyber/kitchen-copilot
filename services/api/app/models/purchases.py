@@ -3,7 +3,7 @@ from decimal import Decimal
 
 from sqlalchemy import (
     BigInteger, String, Boolean, ForeignKey, Numeric, Date, DateTime,
-    Text, CheckConstraint, UniqueConstraint, SmallInteger, Index
+    Text, CheckConstraint, UniqueConstraint, SmallInteger, Index, FetchedValue
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -113,6 +113,7 @@ class PurchaseAttachment(CampusScoped, Base):
 
 
 class PurchaseItem(CampusScoped, Base):
+    __mapper_args__ = {"eager_defaults": False}
     __tablename__ = "purchase_items"
     __table_args__ = (
         CheckConstraint("quantity > 0", name="ck_purchase_item_quantity"),
@@ -148,6 +149,8 @@ class PurchaseItem(CampusScoped, Base):
         ),
         index=True,
     )
+    # Migration c3e8a5f1b7d9: expiry date of the goods on this line (optional).
+    expiry_date: Mapped[date | None] = mapped_column(Date, nullable=True, deferred=True, server_default=FetchedValue())
 
 
 # Purchase-order statuses (Stage 3). There is no approval step: the client

@@ -17,6 +17,7 @@ GUARDED = {
     "d5e8f0b2a314": ("d5e8f0b2a314_platform_super_admin.py", "KC_AUTHORIZE_M1"),
     "e2b7c4d9a5f1": ("e2b7c4d9a5f1_campus_logo_and_photo.py", "KC_AUTHORIZE_MIGRATION"),
     "a7d3e9b1c4f2": ("a7d3e9b1c4f2_one_admin_tasks_permissions.py", "KC_AUTHORIZE_MIGRATION"),
+    "c3e8a5f1b7d9": ("c3e8a5f1b7d9_simplified_operations.py", "KC_AUTHORIZE_MIGRATION"),
 }
 
 

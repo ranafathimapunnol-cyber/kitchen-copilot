@@ -1,6 +1,6 @@
 from sqlalchemy import (
     String, Boolean, ForeignKey, Numeric, UniqueConstraint,
-    CheckConstraint
+    CheckConstraint, FetchedValue
 )
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import func
@@ -67,6 +67,7 @@ class UnitConversion(CampusScoped, Base):
 
 class Item(CampusScoped, Base):
     __tablename__ = "items"
+    __mapper_args__ = {"eager_defaults": False}
     __table_args__ = (
         UniqueConstraint("campus_id", "name", name="uq_item_campus_name"),
         CheckConstraint("minimum_stock >= 0", name="ck_item_minimum_stock"),
@@ -93,10 +94,16 @@ class Item(CampusScoped, Base):
     description: Mapped[str | None] = mapped_column(String(500))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     item_kind: Mapped[str | None] = mapped_column(String(20))
+    # Migration c3e8a5f1b7d9 (simplified inventory). Deferred and marked
+    # server-generated so the rest of the application keeps working on a
+    # database without them; only the inventory screens read them.
+    emoji: Mapped[str | None] = mapped_column(String(16), nullable=True, deferred=True, server_default=FetchedValue())
+    photo_key: Mapped[str | None] = mapped_column(String(200), nullable=True, deferred=True, server_default=FetchedValue())
 
 
 class Supplier(CampusScoped, Base):
     __tablename__ = "suppliers"
+    __mapper_args__ = {"eager_defaults": False}
     __table_args__ = (
         UniqueConstraint("campus_id", "name", name="uq_supplier_campus_name"),
     )
@@ -107,6 +114,10 @@ class Supplier(CampusScoped, Base):
     email: Mapped[str | None] = mapped_column(String(255))
     address: Mapped[str | None] = mapped_column(String(500))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Migration c3e8a5f1b7d9 (deferred, see Item).
+    contact_person: Mapped[str | None] = mapped_column(String(150), nullable=True, deferred=True, server_default=FetchedValue())
+    city: Mapped[str | None] = mapped_column(String(100), nullable=True, deferred=True, server_default=FetchedValue())
+    state: Mapped[str | None] = mapped_column(String(100), nullable=True, deferred=True, server_default=FetchedValue())
 
 
 class MealSession(CampusScoped, Base):

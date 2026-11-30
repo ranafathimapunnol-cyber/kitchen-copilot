@@ -32,6 +32,8 @@ KINDS = {
     "logo": Kind("logo", 512, "png", "image/png"),
     "photo": Kind("photo", 1600, "jpg", "image/jpeg"),
 }
+# Item pictures on the simplified Items page (same processing; PNG, 400 px).
+ITEM_PHOTO = Kind("item", 400, "png", "image/png")
 
 
 class MediaRejected(ValueError):
@@ -68,7 +70,7 @@ def process(kind: Kind, data: bytes) -> bytes:
                 raise MediaRejected(f"The image is too small (at least {MIN_SIDE} px on each side).")
             image.thumbnail((kind.longest_side, kind.longest_side), Image.Resampling.LANCZOS)
             out = io.BytesIO()
-            if kind.name == "logo":
+            if kind.extension == "png":
                 clean = image.convert("RGBA")
                 clean.save(out, format="PNG", optimize=True)
             else:
@@ -79,6 +81,10 @@ def process(kind: Kind, data: bytes) -> bytes:
         raise
     except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
         raise MediaRejected("The image could not be read.") from None
+
+
+def new_item_key(campus_id: int) -> str:
+    return f"campus-{campus_id}/items/item-{secrets.token_hex(16)}.png"
 
 
 def new_key(campus_id: int, kind: Kind) -> str:

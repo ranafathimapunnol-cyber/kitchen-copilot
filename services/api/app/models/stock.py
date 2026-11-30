@@ -5,7 +5,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 
 from sqlalchemy import (
-    CheckConstraint, Date, DateTime, ForeignKey, ForeignKeyConstraint, Index,
+    CheckConstraint, Date, DateTime, FetchedValue, ForeignKey, ForeignKeyConstraint, Index,
     Numeric, String, UniqueConstraint, text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -168,6 +168,7 @@ class KitchenIssue(CampusScoped, DocumentFields, Base):
     corrected only by reversal and re-entry."""
 
     __tablename__ = "kitchen_issues"
+    __mapper_args__ = {"eager_defaults": False}
     __table_args__ = (
         UniqueConstraint("campus_id", "issue_seq", name="uq_kitchen_issue_seq"),
         UniqueConstraint("campus_id", "issue_number", name="uq_kitchen_issue_number"),
@@ -179,8 +180,14 @@ class KitchenIssue(CampusScoped, DocumentFields, Base):
     issue_seq: Mapped[int] = mapped_column(nullable=False)
     issue_number: Mapped[str] = mapped_column(String(20), nullable=False)
     issue_date: Mapped[date] = mapped_column(Date, nullable=False)
-    meal_session_id: Mapped[int] = mapped_column(ForeignKey("meal_sessions.id"), nullable=False)
-    menu_id: Mapped[int] = mapped_column(ForeignKey("menus.id"), nullable=False)
+    # Optional since migration c3e8a5f1b7d9: simplified consumption records a
+    # consumption type (Breakfast, Lunch, Dinner) instead of a session and menu.
+    meal_session_id: Mapped[int | None] = mapped_column(ForeignKey("meal_sessions.id"), nullable=True)
+    menu_id: Mapped[int | None] = mapped_column(ForeignKey("menus.id"), nullable=True)
+    consumption_type: Mapped[str | None] = mapped_column(String(20), nullable=True, deferred=True,
+                                                         server_default=FetchedValue())
+    reference: Mapped[str | None] = mapped_column(String(100), nullable=True, deferred=True,
+                                                  server_default=FetchedValue())
 
 
 class KitchenIssueItem(CampusScoped, LineFields, Base):
