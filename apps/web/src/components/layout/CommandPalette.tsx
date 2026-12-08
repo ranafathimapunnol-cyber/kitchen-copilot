@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { ElementType } from "react";
 import { useRouter } from "next/navigation";
 import {
+  BellRing,
   BookOpen,
   CookingPot,
   CornerDownLeft,
@@ -11,6 +12,8 @@ import {
   Palette,
   Search,
   ShoppingCart,
+  Trash2,
+  Users,
 } from "lucide-react";
 
 import { canAccessPath } from "@/lib/auth/permissions";
@@ -34,6 +37,9 @@ const CREATE: { label: string; href: string; icon: ElementType }[] = [
   { label: "Record consumption (single item)", href: "/dashboard/consumption/single", icon: CookingPot },
   { label: "Record consumption (bulk)", href: "/dashboard/consumption/bulk", icon: ListPlus },
   { label: "Add a menu", href: "/dashboard/menu", icon: BookOpen },
+  { label: "Record waste", href: "/dashboard/waste", icon: Trash2 },
+  { label: "Add kitchen staff", href: "/dashboard/kitchen-staff", icon: Users },
+  { label: "View alerts", href: "/dashboard/alerts", icon: BellRing },
 ];
 
 /**

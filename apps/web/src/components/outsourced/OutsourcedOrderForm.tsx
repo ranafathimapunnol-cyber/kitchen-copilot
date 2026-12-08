@@ -7,7 +7,7 @@ import { Plus, Save, Trash2 } from "lucide-react";
 
 import { api } from "@/lib/api/client";
 import { OUTSOURCED_OPTIONS_ENDPOINT } from "@/lib/api/endpoints";
-import type { OutsourcedOptions } from "@/lib/outsourced";
+import type { OutsourcedItem, OutsourcedOptions } from "@/lib/outsourced";
 import {
   hasOrderErrors,
   lineTotal,
@@ -25,6 +25,7 @@ import { Field, SelectInput, TextArea, TextInput } from "@/components/ui/Field";
 import IconButton from "@/components/ui/IconButton";
 import SearchSelect from "@/components/ui/SearchSelect";
 import { ErrorState, Spinner } from "@/components/ui/States";
+import OutsourcedItemModal from "@/components/outsourced/OutsourcedItemModal";
 
 export const emptyOutsourcedLine = (): OrderLineDraft => ({ itemId: "", quantity: "", unitId: "", rate: "", remarks: "" });
 
@@ -64,6 +65,8 @@ export default function OutsourcedOrderForm({
   const [showErrors, setShowErrors] = useState(false);
   const [saving, setSaving] = useState(false);
   const [submitError, setSubmitError] = useState("");
+  // "+ Add New Item": the line that receives the new item (-1 = none yet).
+  const [adding, setAdding] = useState<number | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -118,6 +121,40 @@ export default function OutsourcedOrderForm({
     );
   }
 
+  /** Choosing an item fills its unit, and its default price and supplier
+   * where those are still empty. */
+  function chooseItem(index: number, item: OutsourcedItem | undefined, value: string) {
+    setDraft((current) => {
+      if (!current) return current;
+      const line = current.lines[index];
+      const lines = current.lines.map((row, i) =>
+        i === index
+          ? {
+              ...row,
+              itemId: value,
+              unitId: item ? String(item.standard_unit_id) : row.unitId,
+              rate: row.rate.trim() || !item?.default_unit_price ? row.rate : String(Number(item.default_unit_price)),
+            }
+          : row,
+      );
+      const supplierId =
+        current.supplierId || !item?.default_supplier_id || line.itemId === value
+          ? current.supplierId
+          : String(item.default_supplier_id);
+      return { ...current, supplierId, lines };
+    });
+  }
+
+  function itemAdded(item: OutsourcedItem) {
+    setOptions((current) =>
+      current
+        ? { ...current, items: [...current.items, item].sort((a, b) => a.name.localeCompare(b.name)) }
+        : current,
+    );
+    if (adding !== null && adding >= 0 && item.is_active) chooseItem(adding, item, String(item.id));
+    setAdding(null);
+  }
+
   function addLine() {
     setDraft((current) => (current ? { ...current, lines: [...current.lines, emptyOutsourcedLine()] } : current));
     setLineKeys((keys) => [...keys, nextKey.current++]);
@@ -146,13 +183,24 @@ export default function OutsourcedOrderForm({
   const itemOptions = keep(activeItems, options.items, "").map((item) => ({ value: String(item.id), label: item.name }));
 
   return (
+    <>
     <form onSubmit={submit} noValidate className="space-y-6" data-outsourced-form>
       {submitError && <Alert tone="error" title="Order not saved">{submitError}</Alert>}
       {errors && hasOrderErrors(errors) && <Alert tone="error">Check the highlighted fields.</Alert>}
       {activeItems.length === 0 && (
-        <Alert tone="warning" title="No outsourced items">
-          No item is classified as outsourced food yet. An Admin or Kitchen Manager sets an item&rsquo;s kind to
-          &ldquo;Outsourced&rdquo; under Items; items with stock movements cannot be outsourced.
+        <Alert tone="warning" title="No outsourced food items yet" data-outsourced-empty>
+          <span className="flex flex-wrap items-center gap-3">
+            <span>
+              {options.can_manage_items
+                ? "Add the first item you order from a supplier, such as a dish or snack. It will be selected on the first line."
+                : "No item is set up as outsourced food yet. Ask an Admin or Kitchen Manager to add one."}
+            </span>
+            {options.can_manage_items && (
+              <Button size="sm" variant="secondary" icon={<Plus size={14} aria-hidden />} onClick={() => setAdding(0)}>
+                Add New Item
+              </Button>
+            )}
+          </span>
         </Alert>
       )}
 
@@ -223,10 +271,7 @@ export default function OutsourcedOrderForm({
                         options={line.itemId && !itemOptions.some((o) => o.value === line.itemId)
                           ? [...itemOptions, ...options.items.filter((i) => String(i.id) === line.itemId).map((i) => ({ value: String(i.id), label: i.name }))]
                           : itemOptions}
-                        onChange={(value) => {
-                          const chosen = options.items.find((row) => String(row.id) === value);
-                          setLine(index, { itemId: value, unitId: line.unitId || (chosen ? String(chosen.standard_unit_id) : "") });
-                        }} />
+                        onChange={(value) => chooseItem(index, options.items.find((row) => String(row.id) === value), value)} />
                     )}
                   </Field>
                   <Field label="Quantity" required error={lineErrors.quantity}>
@@ -259,6 +304,13 @@ export default function OutsourcedOrderForm({
                         onChange={(event) => setLine(index, { remarks: event.target.value })} />
                     )}
                   </Field>
+                  {options.can_manage_items && (
+                    <button type="button" disabled={saving} onClick={() => setAdding(index)}
+                      className="-mt-2 justify-self-start text-xs font-medium text-brand-700 hover:underline disabled:opacity-50 sm:col-span-2 lg:order-last lg:col-span-6"
+                      data-add-outsourced-item>
+                      + Add New Item
+                    </button>
+                  )}
                   <div className="lg:pt-7">
                     <IconButton label={`Remove order line ${index + 1}`} icon={<Trash2 size={16} />} tone="danger"
                       disabled={saving || draft.lines.length === 1} onClick={() => removeLine(index)} />
@@ -267,7 +319,13 @@ export default function OutsourcedOrderForm({
               </fieldset>
             );
           })}
-          <Button variant="secondary" icon={<Plus size={15} aria-hidden />} disabled={saving} onClick={addLine}>Add item</Button>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <Button variant="secondary" icon={<Plus size={15} aria-hidden />} disabled={saving} onClick={addLine}>Add line</Button>
+            <p className="text-sm text-slate-700" data-outsourced-total>
+              Planned total <span className="font-semibold tabular-nums text-slate-900">{formatRupees(planned)}</span>
+              <span className="block text-right text-xs text-slate-500">The supplier&rsquo;s bill is the expenditure.</span>
+            </p>
+          </div>
         </CardBody>
       </Card>
 
@@ -278,5 +336,10 @@ export default function OutsourcedOrderForm({
         <Button type="submit" icon={<Save size={15} aria-hidden />} loading={saving}>{submitLabel}</Button>
       </div>
     </form>
+    {/* Outside the order form: the item form's submit must not bubble into it. */}
+    {adding !== null && (
+      <OutsourcedItemModal options={options} onClose={() => setAdding(null)} onSaved={itemAdded} />
+    )}
+    </>
   );
 }

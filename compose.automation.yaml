@@ -1,0 +1,105 @@
+# Automation engine (M10): Redis broker, Celery worker and Celery Beat.
+#
+# Opt-in overlay, so a plain "--profile core" start keeps working exactly as
+# before (the API then runs the automation tick and system-task checks
+# itself). With this overlay the API gets CELERY_BROKER_URL, stops its own
+# background loop, and Beat schedules that work instead: never both.
+#
+#   docker compose -f compose.yaml -f compose.automation.yaml \
+#     -f ~/.config/kitchen-copilot/compose.local-safety.yaml \
+#     --profile core --profile mail --profile automation up -d --build
+#
+# LOCAL DEVELOPMENT ONLY: the worker sends email through Mailpit (the same
+# routing the local-safety override gives the API). A production deployment
+# supplies its own SMTP settings to the worker and its own Redis.
+#
+# Redis holds messages only; PostgreSQL holds all automation state, so
+# Redis needs no persistence and is not published to the host.
+
+x-automation-env: &automation-env
+  DATABASE_URL: postgresql+psycopg://kitchen:kitchen_dev_password@db:5432/kitchen_copilot_db
+  CELERY_BROKER_URL: redis://redis:6379/0
+  AUTOMATION_ENABLED: "true"
+  SYSTEM_TASKS_ENABLED: "true"
+  SMTP_HOST: "mailpit"
+  SMTP_PORT: "1025"
+  SMTP_STARTTLS: "false"
+  SMTP_SSL: "false"
+  SMTP_USERNAME: ""
+  SMTP_PASSWORD: ""
+  EMAIL_FROM: "no-reply@kitchencopilot.local"
+  FRONTEND_BASE_URL: "http://localhost:8080"
+  # The agent is not used by the worker.
+  AGENT_ENABLED: "false"
+
+services:
+  api:
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/0
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  redis:
+    image: redis:7.4.2-alpine
+    profiles: ["automation"]
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb",
+              "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  worker:
+    profiles: ["automation"]
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - services/api/.env
+    environment: *automation-env
+    # Separate queues so slow email never holds back rule evaluation.
+    command: ["celery", "-A", "app.worker.celery_app", "worker", "-Q", "default,rules,actions,email",
+              "--concurrency", "2", "--loglevel", "INFO", "-n", "worker@%h"]
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_healthy        # migrations have run
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.worker.celery_app inspect ping -d worker@$$HOSTNAME --timeout 5 | grep -q pong"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 20s
+
+  # Exactly one Beat. A second one would only queue duplicate ticks, which
+  # the tick's PostgreSQL advisory lock turns into no-ops.
+  beat:
+    profiles: ["automation"]
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - services/api/.env
+    environment: *automation-env
+    command: ["celery", "-A", "app.worker.celery_app", "beat", "--schedule", "/tmp/celerybeat-schedule",
+              "--loglevel", "INFO"]
+    depends_on:
+      redis:
+        condition: service_healthy
+      worker:
+        condition: service_started
+    # Healthy when a worker has run Beat's heartbeat task in the last 2 minutes.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,time,redis; v=redis.Redis.from_url(os.environ['CELERY_BROKER_URL']).get('kc:automation:heartbeat'); raise SystemExit(0 if v and time.time()-int(v)<120 else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 4
+      start_period: 90s

@@ -5,25 +5,31 @@ import type { ReactNode } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
-  Activity, BarChart3, Building2, LayoutDashboard, Loader2, LogOut, Menu, PlugZap, ScrollText, Settings, ShieldCheck, Users, X,
+  Activity, Building2, Landmark, LayoutDashboard, Loader2, LogOut, Menu, Settings, X,
 } from "lucide-react";
 
 import { api, clearCsrfToken } from "@/lib/api/client";
 import { PLATFORM_API, type PlatformUser } from "@/lib/platform";
+import { CONSOLE_HOME, allowedPath, loginPathFor, portalOf, readPortalHint, rememberPortal, type Portal } from "@/lib/platformPortal";
+import BrandMark from "@/components/brand/BrandMark";
 import ThemePicker from "@/components/ui/ThemePicker";
 import { ToastProvider } from "@/components/ui/Toast";
 import { cn } from "@/components/ui/cn";
 
-const NAV = [
-  { label: "Organisation overview", href: "/platform", icon: LayoutDashboard },
-  { label: "Campuses", href: "/platform/campuses", icon: Building2 },
-  { label: "Organisation analytics", href: "/platform/analytics", icon: BarChart3 },
-  { label: "Platform users", href: "/platform/users", icon: Users },
-  { label: "Platform audit log", href: "/platform/audit", icon: ScrollText },
-  { label: "Integrations", href: "/platform/integrations", icon: PlugZap },
-  { label: "System health", href: "/platform/health", icon: Activity },
-  { label: "Settings", href: "/platform/settings", icon: Settings },
-];
+// Each account's sections (owner request 7 Dec 2026). Kitchen operations
+// are never here: platform accounts cannot open campus screens.
+const NAV: Record<Portal, { label: string; href: string; icon: typeof Landmark }[]> = {
+  platform: [
+    { label: "Organisations", href: "/platform/organizations", icon: Landmark },
+    { label: "System Health", href: "/platform/health", icon: Activity },
+    { label: "Settings", href: "/platform/settings", icon: Settings },
+  ],
+  organisation: [
+    { label: "Overview", href: "/platform/overview", icon: LayoutDashboard },
+    { label: "Campuses", href: "/platform/campuses", icon: Building2 },
+    { label: "Settings", href: "/platform/settings", icon: Settings },
+  ],
+};
 
 const PlatformUserContext = createContext<PlatformUser | null>(null);
 
@@ -42,7 +48,7 @@ export async function platformSignOut(): Promise<void> {
     await api.post(`${PLATFORM_API}/auth/logout`);
   } finally {
     clearCsrfToken();
-    window.location.replace("/platform/login");
+    window.location.replace(loginPathFor(readPortalHint()));
   }
 }
 
@@ -63,18 +69,23 @@ export default function PlatformShell({ children }: { children: ReactNode }) {
   useEffect(() => {
     let active = true;
     api.get<PlatformUser>(`${PLATFORM_API}/auth/me`)
-      .then((u) => active && setUser(u))
+      .then((u) => { if (!active) return; rememberPortal(portalOf(u)); setUser(u); })
       .catch((err: unknown) => {
         if (!active) return;
         const message = err instanceof Error ? err.message : "";
         if (/d5e8f0b2a314|not available/i.test(message)) setProblem(message);
-        else router.replace("/platform/login");
+        else router.replace(loginPathFor(readPortalHint()));
       });
     return () => { active = false; };
   }, [router]);
 
   // eslint-disable-next-line react-hooks/set-state-in-effect -- close the phone menu on navigation
   useEffect(() => { setMenuOpen(false); }, [pathname]);
+
+  // A section outside this account's navigation opens its home instead.
+  const portal: Portal | null = user ? portalOf(user) : null;
+  const misplaced = portal !== null && !allowedPath(portal, pathname);
+  useEffect(() => { if (portal && misplaced) router.replace(CONSOLE_HOME[portal]); }, [portal, misplaced, router]);
 
   if (problem) {
     return (
@@ -89,7 +100,7 @@ export default function PlatformShell({ children }: { children: ReactNode }) {
     );
   }
 
-  if (!user) {
+  if (!user || !portal || misplaced) {
     return (
       <main className="flex min-h-screen items-center justify-center gap-2.5 bg-slate-50 text-sm text-slate-500" role="status">
         <Loader2 size={16} className="animate-spin" aria-hidden /> Checking your platform session…
@@ -98,30 +109,37 @@ export default function PlatformShell({ children }: { children: ReactNode }) {
   }
 
   const nav = (
-    <nav aria-label="Platform navigation" className="space-y-1">
-      {NAV.map(({ label, href, icon: Icon }) => {
-        const active = isActive(pathname, href);
-        return (
-          <Link key={href} href={href} aria-current={active ? "page" : undefined}
-            className={cn("flex h-10 items-center gap-3 rounded-lg px-3 text-[13.5px] transition-colors",
-              active ? "bg-slate-900 font-semibold text-white" : "font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-950")}>
-            <Icon size={17} aria-hidden className={active ? "text-current" : "text-slate-400"} />
-            {label}
-          </Link>
-        );
-      })}
+    <nav aria-label="Platform navigation">
+      <ul className="space-y-0.5">
+        {NAV[portal].map(({ label, href, icon: Icon }) => {
+          const active = isActive(pathname, href);
+          return (
+            <li key={href}>
+              <Link href={href} aria-current={active ? "page" : undefined}
+                className={cn("group flex h-9 items-center gap-3 rounded-lg px-3 text-[13.5px] transition-colors",
+                  active ? "bg-[#202522] font-semibold text-[#f0f0eb]" : "font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-950")}>
+                <Icon size={16} aria-hidden className={active ? "text-[#d9f18d]" : "text-slate-400 group-hover:text-slate-600"} />
+                {label}
+              </Link>
+            </li>
+          );
+        })}
+      </ul>
     </nav>
   );
 
   const brand = (
-    <Link href="/platform" className="flex items-center gap-3">
-      <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#d9f18d] text-[#202522]"><ShieldCheck size={20} aria-hidden /></span>
+    <Link href={CONSOLE_HOME[portal]} className="flex items-center gap-3 rounded-lg focus-visible:outline-2 focus-visible:outline-offset-4">
+      <BrandMark className="h-9 w-9" />
       <span className="leading-tight">
-        <span className="block text-[15px] font-bold tracking-tight text-slate-900">Kitchen Copilot</span>
-        <span className="block text-[9.5px] font-semibold tracking-[0.18em] text-slate-500 uppercase">Platform administration</span>
+        <span className="block text-[15px] font-semibold tracking-[-0.01em] text-slate-900">Kitchen Copilot</span>
+        <span className="block text-[10px] font-medium tracking-[0.14em] text-slate-500 uppercase">{portal === "platform" ? "Platform admin" : "Organisation admin"}</span>
       </span>
     </Link>
   );
+
+  const initials = user.full_name.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]?.toUpperCase()).join("") || "?";
+  const current = NAV[portal].find((item) => isActive(pathname, item.href))?.label ?? "Platform";
 
   return (
     <PlatformUserContext.Provider value={user}>
@@ -129,10 +147,13 @@ export default function PlatformShell({ children }: { children: ReactNode }) {
         <div className="min-h-screen bg-slate-50" data-platform-shell>
           <aside className="fixed inset-y-0 left-0 z-40 hidden w-64 flex-col border-r border-slate-200 bg-sidebar px-4 py-5 lg:flex">
             {brand}
-            <div className="mt-8 flex-1 overflow-y-auto">{nav}</div>
-            <div className="border-t border-slate-200 pt-4 text-xs text-slate-500">
-              <p className="truncate font-medium text-slate-800">{user.full_name}</p>
-              <p className="truncate">{user.email}</p>
+            <div className="mt-7 flex-1 overflow-y-auto">{nav}</div>
+            <div className="flex items-center gap-3 border-t border-slate-200 pt-4">
+              <span aria-hidden className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-slate-100 text-xs font-semibold text-slate-700">{initials}</span>
+              <span className="min-w-0 text-xs leading-tight">
+                <span className="block truncate font-semibold text-slate-800">{user.full_name}</span>
+                <span className="block truncate text-slate-500">{user.email}</span>
+              </span>
             </div>
           </aside>
 
@@ -149,17 +170,18 @@ export default function PlatformShell({ children }: { children: ReactNode }) {
           )}
 
           <div className="lg:pl-64">
-            <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-3 border-b border-slate-200 bg-slate-50/90 px-4 backdrop-blur-md sm:px-6 lg:px-10">
+            <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-3 border-b border-slate-200/80 bg-slate-50/85 px-4 backdrop-blur-md sm:px-6 lg:px-10">
               <div className="flex min-w-0 items-center gap-2">
                 <button type="button" aria-label="Open navigation" className="-ml-2 rounded-xl p-2 text-slate-600 hover:bg-slate-100 lg:hidden" onClick={() => setMenuOpen(true)}><Menu size={20} /></button>
-                <span className="rounded-full bg-[#d9f18d] px-2.5 py-1 text-[10.5px] font-semibold tracking-[0.12em] text-[#202522] uppercase">Platform</span>
-                <span className="hidden truncate text-sm text-slate-500 sm:inline">Organisation-level administration · separate from campus operations</span>
+                <span className="rounded-md bg-[#d9f18d] px-2 py-0.5 text-[10.5px] font-semibold tracking-[0.12em] text-[#202522] uppercase">{portal === "platform" ? "Platform" : "Organisation"}</span>
+                <span aria-hidden className="hidden text-slate-300 sm:inline">/</span>
+                <span className="hidden truncate text-sm font-medium text-slate-700 sm:inline" data-platform-crumb>{current}</span>
               </div>
               <div className="flex shrink-0 items-center gap-2">
                 <ThemePicker compact />
                 <button type="button" disabled={signingOut}
                   onClick={() => { setSigningOut(true); void platformSignOut(); }}
-                  className="flex h-9 items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 text-sm font-medium text-slate-700 hover:border-slate-400 disabled:opacity-60">
+                  className="flex h-9 items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 text-[13px] font-medium text-slate-700 shadow-xs transition-colors hover:border-slate-300 hover:bg-slate-50 disabled:opacity-60">
                   {signingOut ? <Loader2 size={15} className="animate-spin" aria-hidden /> : <LogOut size={15} aria-hidden />}
                   <span className="hidden sm:inline">Sign out</span>
                 </button>

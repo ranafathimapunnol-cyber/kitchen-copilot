@@ -77,4 +77,10 @@ def get_platform_user(
     if (not user or not user.is_active or user.role != UserRole.SUPER_ADMIN or user.campus_id is not None
             or not fingerprint_matches(payload, user.password_hash) or session_revoked(user, payload)):
         raise error
+    # An Organisation Owner's sessions end when their organisation is deactivated.
+    if user.organization_id:
+        from app.models.organization import Organization
+
+        if not db.query(Organization.is_active).filter(Organization.id == user.organization_id).scalar():
+            raise error
     return user

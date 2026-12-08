@@ -183,76 +183,38 @@ def test_rule_reader_understands_the_three_example_requests(db, plan_world):
     assert stock.workflow == "stock_difference" and stock.item_id == a.item.id and stock.plan_date == "2026-11-26"
 
 
-def test_plan_and_procure_proposes_drafts_and_executes_only_after_approval(client, db, plan_world, agent_on):
+def test_plan_and_procure_explains_that_meal_planning_was_removed(client, db, plan_world, agent_on):
+    """4 Dec 2026: meal plans were removed, so Copilot drafts neither plans
+    nor plan-based purchase orders; it points to Tasks instead."""
     a = plan_world.a
     act_as(client, a.admin)
     biryani_standards(client, a)
-    # Rice was last bought from Supplier A; Chicken has no purchase history.
-    bill = Purchase(campus_id=a.campus.id, supplier_id=a.supplier.id, invoice_number="R-1", purchase_date=campus_today(),
-                    subtotal=Decimal("100"), discount=0, extra_charges=0, grand_total=Decimal("100"), status="DRAFT",
-                    created_by=a.admin.id)
-    db.add(bill)
-    db.flush()
-    db.add(PurchaseItem(campus_id=a.campus.id, purchase_id=bill.id, item_id=a.item.id, quantity=Decimal("2"),
-                        unit_id=a.kg.id, unit_rate=Decimal("50"), line_total=Decimal("100")))
-    db.commit()
     act_as(client, a.manager)
-    first = ask(client, "Plan tomorrow's lunch for 450 people and tell me what we need to buy")
-    answer = first["answer"]["payload"]
-    assert answer["status"] == "answered" and answer["plan"], first
-    table = next(b for b in answer["blocks"] if b["type"] == "table")
-    rice = next(r for r in table["rows"] if r[0] == "Rice")
-    assert rice[2] == "67.500 kg" and rice[3] == "20.000 kg" and rice[4] == "47.500 kg"  # 450 × 150 g; 20 kg in stock
-    kinds = sorted(p["action_type"] for p in first["proposals"])
-    assert kinds == ["CREATE_MEAL_PLAN_DRAFT", "CREATE_PURCHASE_ORDER_DRAFT"]
-    assert "Chicken" in first["answer"]["content"]  # no earlier supplier
-    assert db.query(MealPlan).count() == 0 and db.query(PurchaseOrder).count() == 0  # nothing written yet
-    assert db.query(AgentStep).filter(AgentStep.kind == "tool").count() >= 3
-
-    order = next(p for p in first["proposals"] if p["action_type"] == "CREATE_PURCHASE_ORDER_DRAFT")
-    act_as(client, a.staff)  # STAFF can never decide it (purchase_order.* is not STAFF-usable)
-    assert client.post(f"{AGENT}/proposals/{order['id']}/approve", json={}).status_code == 403
-    act_as(client, a.manager)
-    done = ok(client.post(f"{AGENT}/proposals/{order['id']}/approve", json={"note": "Checked"}))
-    assert done["status"] == "EXECUTED" and done["result"]["entity"] == "PURCHASE_ORDER"
-    po = db.query(PurchaseOrder).one()
-    assert done["result"]["href"] == f"/dashboard/purchase-orders/{po.id}"  # the new order, not the list
-    assert po.status == "DRAFT"
-    assert client.post(f"{AGENT}/proposals/{order['id']}/approve", json={}).status_code == 409  # no duplicate
-    plan = next(p for p in first["proposals"] if p["action_type"] == "CREATE_MEAL_PLAN_DRAFT")
-    rejected = ok(client.post(f"{AGENT}/proposals/{plan['id']}/reject", json={"reason": "Menu will change"}))
-    assert rejected["status"] == "REJECTED" and db.query(MealPlan).count() == 0
-    actions = {r.action for r in db.query(AuditLog).filter_by(entity_type="AGENT_PROPOSAL")}
-    assert {"APPROVE", "EXECUTED", "REJECT"} <= actions
+    reply = ask(client, "Plan tomorrow's lunch for 450 people and tell me what we need to buy")
+    assert "Meal planning was removed" in reply["answer"]["content"]
+    assert reply["proposals"] == []
+    assert {"label": "Tasks", "href": "/dashboard/tasks"} in reply["answer"]["payload"]["links"]
+    assert db.query(MealPlan).count() == 0 and db.query(PurchaseOrder).count() == 0
 
 
 def test_permission_is_rechecked_at_approval_time(client, db, plan_world, agent_on):
     a = plan_world.a
-    act_as(client, a.admin)
-    biryani_standards(client, a)
     act_as(client, a.manager)
-    reply = ask(client, "Plan tomorrow's lunch for 400 people")
-    plan = next(p for p in reply["proposals"] if p["action_type"] == "CREATE_MEAL_PLAN_DRAFT")
+    cid = ask(client, "What needs my attention today?")["conversation_id"]
+    proposal = AgentProposal(campus_id=a.campus.id, conversation_id=cid, workflow="attention",
+                             action_type="CREATE_PURCHASE_ORDER_DRAFT", title="Draft order", rationale="Test",
+                             payload={"supplier_id": a.supplier.id, "supplier_name": a.supplier.name,
+                                      "order_date": campus_today().isoformat(), "expected_date": None, "remarks": None,
+                                      "items": [{"item_id": a.item.id, "quantity": "5", "unit_id": a.kg.id,
+                                                 "item_name": "Rice", "unit_symbol": "kg"}]},
+                             required_permission="purchase_order.create", created_by=a.manager.id)
+    db.add(proposal)
+    db.commit()
     # The manager is demoted to STAFF before deciding.
     a.manager.role = UserRole.STAFF
     db.commit()
-    assert client.post(f"{AGENT}/proposals/{plan['id']}/approve", json={}).status_code in (401, 403)
-    assert db.query(MealPlan).count() == 0
-
-
-def test_agent_asks_for_missing_details_and_continues(client, plan_world, agent_on):
-    a = plan_world.a
-    act_as(client, a.admin)
-    biryani_standards(client, a)
-    first = ask(client, "Help me plan a meal and what to buy")
-    assert first["answer"]["payload"]["status"] == "needs_info" and first["answer"]["payload"]["choices"]
-    cid = first["conversation_id"]
-    second = ask(client, "tomorrow", cid)
-    assert "session" in second["answer"]["content"].lower()
-    third = ask(client, "Lunch", cid)
-    assert "how many" in third["answer"]["content"].lower()
-    fourth = ask(client, "420 people", cid)
-    assert fourth["answer"]["payload"]["status"] == "answered" and fourth["proposals"]
+    assert client.post(f"{AGENT}/proposals/{proposal.id}/approve", json={}).status_code in (401, 403)
+    assert db.query(PurchaseOrder).count() == 0
 
 
 def test_staff_without_permissions_is_refused_and_campus_is_isolated(client, db, plan_world, agent_on):
@@ -310,30 +272,34 @@ def test_stock_difference_investigation_proposes_a_request_only(client, db, kitc
 
 
 def test_fake_llm_reader_is_used_and_failure_falls_back(client, db, plan_world, monkeypatch):
+    """5 Dec 2026: one Gemini call per turn (the planner) chooses the job; the
+    workflow's details are read by the rules. A failure falls back to the
+    rules and is recorded."""
+    from app.agent import planner
+
     a = plan_world.a
     monkeypatch.setattr(settings, "AGENT_ENABLED", True)
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-key-not-real")
+    monkeypatch.setattr(planner, "llm_health", lambda force=False: {"state": "ready"})
     seen = {}
 
-    def fake(text, today, names):
+    def fake(text, today, names, pending):
         seen["names"] = names
-        return agent_intent.Intent(workflow="plan_procure", plan_date=(today + timedelta(days=1)).isoformat(),
-                                   meal_session_id=a.lunch.id, menu_id=a.biryani.id, headcount=200, reader="gemini")
+        return "explain_spending", {}
 
-    monkeypatch.setattr(agent_intent, "gemini_read", fake)
+    monkeypatch.setattr(planner, "gemini_plan", fake)
     act_as(client, a.admin)
-    biryani_standards(client, a)
-    reply = ask(client, "Sort out lunch tomorrow, two hundred heads")
-    assert reply["answer"]["payload"]["reader"] == "gemini" and reply["proposals"]
-    assert set(seen["names"]) == {"sessions", "menus", "items"}  # no supplier, money or stock data
+    reply = ask(client, "How come the food bills are so different this month?")
+    assert reply["answer"]["payload"]["reader"] == "gemini" and reply["answer"]["payload"]["workflow"] == "explain_spending"
+    assert set(seen["names"]) == {"items", "suppliers", "sessions"}  # names only: no money or stock data
 
     def broken(*_args):
         raise TimeoutError("offline")
 
-    monkeypatch.setattr(agent_intent, "gemini_read", broken)
+    monkeypatch.setattr(planner, "gemini_plan", broken)
     fallback = ask(client, "Plan tomorrow's lunch for 300 people")
-    assert fallback["answer"]["payload"]["reader"] == "rules"
-    assert db.query(AgentStep).filter(AgentStep.name == "gemini_read", AgentStep.ok.is_(False)).count() == 1
+    assert fallback["answer"]["payload"]["reader"] == "rules" and "Meal planning was removed" in fallback["answer"]["content"]
+    assert db.query(AgentStep).filter(AgentStep.name == "gemini_plan", AgentStep.ok.is_(False)).count() == 1
 
 
 # ============================================================
@@ -421,16 +387,3 @@ def test_asking_again_does_not_queue_the_same_proposal_twice(client, db, kitchen
     done = ok(client.post(f"{AGENT}/proposals/{first['proposals'][0]['id']}/approve", json={}))
     adjustment = db.query(StockAdjustment).one()
     assert done["result"]["href"] == f"/dashboard/stock-adjustments/{adjustment.id}"
-
-
-def test_session_without_menu_offers_only_sessions_that_have_one(client, db, plan_world, agent_on):
-    from app.models.master_data import MealSession
-    a = plan_world.a
-    db.add(MealSession(campus_id=a.campus.id, name="Supper"))
-    db.commit()
-    act_as(client, a.manager)
-    reply = ask(client, "Plan supper tomorrow for 100 people")
-    payload = reply["answer"]["payload"]
-    assert payload["status"] == "needs_info" and "no active menu" in reply["answer"]["content"]
-    offered = {c["label"] for c in payload["choices"]}
-    assert "Supper" not in offered and offered <= {"Lunch", "Dinner", "Breakfast", "  breakfast "}

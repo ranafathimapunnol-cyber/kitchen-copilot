@@ -30,6 +30,7 @@ export const ENDPOINTS = {
   supplierPayments: "/api/supplier-payments",
   supplierBalances: "/api/supplier-balances",
   supplierBillBalances: "/api/supplier-balances/bills",
+  supplierBillSummary: "/api/supplier-balances/summary",
 
   supplierBills: "/api/purchases/",
   purchasesVsPaymentsReport: "/api/reports/purchases-vs-payments",
@@ -139,6 +140,11 @@ export function supplierBillEndpoint(purchaseId: number): string {
   return `/api/purchases/${purchaseId}`;
 }
 
+/** The bill as a PDF invoice (5 Dec 2026). */
+export function supplierBillPdfEndpoint(purchaseId: number): string {
+  return `${supplierBillEndpoint(purchaseId)}/pdf`;
+}
+
 /** Payments recorded against one supplier bill (GET lists, POST records). */
 export function billPaymentsEndpoint(purchaseId: number): string {
   return `/api/purchases/${purchaseId}/payments`;
@@ -168,7 +174,9 @@ export function stockAdjustmentActionEndpoint(adjustmentId: number, action: "app
 // Meal records (Stage 5).
 export const MEAL_RECORDS_ENDPOINT = "/api/meal-records";
 export const MEAL_OPTIONS_ENDPOINT = "/api/meal-records/options";
+export const MEAL_MOCK_HEADCOUNT_ENDPOINT = "/api/meal-records/mock-headcount";
 export const MEAL_RETAINED_ENDPOINT = "/api/meal-records/retained";
+export const HEADCOUNT_SYNC_ENDPOINT = "/api/headcount-sync";
 
 export function mealRecordEndpoint(recordId: number | string): string {
   return `/api/meal-records/${recordId}`;
@@ -182,16 +190,13 @@ export function mealDishEndpoint(recordId: number, dishId: number, part?: "distr
   return `/api/meal-records/${recordId}/dishes/${dishId}${part ? `/${part}` : ""}`;
 }
 
-// Meal planning (Stage 6).
+// Portion standards (Stage 6; meal plans were removed on 4 Dec 2026).
 export const PORTION_STANDARDS_ENDPOINT = "/api/portion-standards";
 export const PORTION_STANDARD_OPTIONS_ENDPOINT = "/api/portion-standards/options";
 export const PORTION_STANDARD_COPY_ENDPOINT = "/api/portion-standards/copy-from-menu";
 export const PORTION_STANDARD_SUGGESTION_RECORDS_ENDPOINT = "/api/portion-standards/suggestion/records";
 export const PORTION_STANDARD_SUGGESTION_PREVIEW_ENDPOINT = "/api/portion-standards/suggestion/preview";
 export const PORTION_STANDARD_SUGGESTION_ENDPOINT = "/api/portion-standards/suggestion";
-export const MEAL_PLANS_ENDPOINT = "/api/meal-plans";
-export const MEAL_PLAN_OPTIONS_ENDPOINT = "/api/meal-plans/options";
-export const MEAL_PLAN_PREFILL_ENDPOINT = "/api/meal-plans/prefill";
 
 export function portionStandardEndpoint(standardId: number | string): string {
   return `/api/portion-standards/${standardId}`;
@@ -201,13 +206,6 @@ export function portionStandardActionEndpoint(standardId: number, action: "appro
   return `/api/portion-standards/${standardId}/${action}`;
 }
 
-export function mealPlanEndpoint(planId: number | string): string {
-  return `/api/meal-plans/${planId}`;
-}
-
-export function mealPlanActionEndpoint(planId: number, action: "approve" | "cancel" | "comparison"): string {
-  return `/api/meal-plans/${planId}/${action}`;
-}
 
 /** Item classification (raw, prepared, outsourced): ADMIN and KITCHEN_MANAGER only. */
 export function itemKindEndpoint(itemId: number | string): string {
@@ -218,6 +216,11 @@ export function itemKindEndpoint(itemId: number | string): string {
 // through outsourced_food.create/update; costs only with purchase_bill.read.
 export const OUTSOURCED_ORDERS_ENDPOINT = "/api/outsourced-orders";
 export const OUTSOURCED_OPTIONS_ENDPOINT = "/api/outsourced-orders/options";
+/** Outsourced food items: POST adds one (Admin / Kitchen Manager). */
+export const OUTSOURCED_ITEMS_ENDPOINT = "/api/outsourced-orders/items";
+export function outsourcedItemEndpoint(itemId: number): string {
+  return `/api/outsourced-orders/items/${itemId}`;
+}
 export const OUTSOURCED_REPORT_ENDPOINT = "/api/outsourced-food/report";
 export const OUTSOURCED_REPORT_EXPORT_ENDPOINT = "/api/outsourced-food/report/export";
 
@@ -275,3 +278,8 @@ export const PLATFORM_ENDPOINT = "/api/platform";
 
 // Stage 12: Kitchen Copilot.
 export const AGENT_ENDPOINT = "/api/agent";
+
+/** A bill's verification history (GET) and verification actions (POST). */
+export function billVerificationEndpoint(purchaseId: number): string {
+  return `/api/purchases/${purchaseId}/verification`;
+}

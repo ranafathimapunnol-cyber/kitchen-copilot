@@ -111,49 +111,6 @@ def call(trace: Trace, name: str, **kwargs) -> Any:
 # READ TOOLS
 # ============================================================
 
-@tool("meal_options", "Active meal sessions and menus of the campus.", ("meal_plan.create",), PLANNERS)
-def meal_options(db: Session, user: User) -> dict:
-    from app.api.routes.planning import plan_options
-    return plan_options(db=db, user=user)
-
-
-@tool("plan_requirements", "Approved standards in effect, required quantities, current stock and the "
-      "procurement gap for a date, meal session, menu and headcount (PLAN04 calculation).",
-      ("meal_plan.create",), PLANNERS)
-def plan_requirements(db: Session, user: User, plan_date: date, meal_session_id: int, menu_id: int,
-                      headcount: int | None) -> dict:
-    from app.api.routes.planning import Units, compute, plan_prefill
-    from app.services.stock_ledger import quantity_text
-
-    prefill = plan_prefill(plan_date=plan_date, meal_session_id=meal_session_id, menu_id=menu_id, db=db, user=user)
-    record = prefill.get("meal_record") or {}
-    used = headcount or record.get("expected_total")
-    units = Units(db, user.campus_id)
-    lines = []
-    for row in prefill["items"]:
-        std = row["standard"]
-        line = {"item_id": row["item_id"], "item_name": row["item_name"],
-                "standard": f'{std["quantity_per_person"]} {std["unit_symbol"]} per person (v{std["version_no"]}, '
-                            f'from {std["effective_from"]})',
-                "base_unit_id": row["base_unit_id"], "base_unit_symbol": row["base_unit_symbol"],
-                "available_stock": row["available_stock"], "required": None, "gap": None}
-        if used:
-            result = compute(used, Decimal(std["quantity_per_person"]), units.by_id[std["unit_id"]],
-                             Decimal(std["factor_to_base"]), units.by_id[row["base_unit_id"]])
-            base_need = result["base"]
-            gap = max(base_need - Decimal(row["available_stock"]), Decimal("0")) if base_need is not None else None
-            line.update(required=quantity_text(base_need) if base_need is not None else None,
-                        required_in_standard_unit=f'{quantity_text(result["required"])} {std["unit_symbol"]}',
-                        rounded_up=result["rounded_up"], gap=quantity_text(gap) if gap is not None else None)
-        lines.append(line)
-    return {"plan_date": plan_date.isoformat(), "headcount": used,
-            "headcount_source": "your request" if headcount else ("meal record (expected total)" if used else None),
-            "meal_record": prefill.get("meal_record"), "existing_plan": prefill.get("existing_plan"),
-            "warnings": prefill.get("session_warnings", []), "lines": lines,
-            "unavailable_items": prefill.get("unavailable_items", []),
-            "availability_note": prefill.get("availability_note")}
-
-
 @tool("last_suppliers", "The supplier each item was most recently bought from (supplier bills).",
       ("purchase_order.create",), PLANNERS)
 def last_suppliers(db: Session, user: User, item_ids: list[int]) -> dict:

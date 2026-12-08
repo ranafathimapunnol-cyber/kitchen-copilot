@@ -84,10 +84,11 @@ export default function CostTrackingPage() {
 
   return (
     <div className="space-y-6 pb-6">
-      <PageHeader eyebrow="Analysis" icon={ChartColumn} title="Cost Tracking"
+      <PageHeader eyebrow="Inventory reports" icon={ChartColumn} title="Cost Tracking"
         description="What the kitchen's food cost, what was wasted and what was spent on purchases."
         actions={<Button variant="secondary" icon={<FileSpreadsheet size={15} aria-hidden />} loading={exporting}
           disabled={!report || loading || incomplete || !!error} onClick={() => void exportExcel()}>Download Excel</Button>} />
+
 
       <Card className="p-4">
         <PeriodFilter value={period} onChange={setPeriod} />

@@ -464,8 +464,8 @@ def test_order_information_is_hidden_from_staff(client, db, world, stock):
     assert (receiving["purchase_order_id"], receiving["purchase_order_number"]) == (None, None)
     assert all(line["ordered_quantity"] is None and line["purchase_order_item_id"] is None
                for line in receiving["lines"])
-    feed = client.get("/api/dashboard/overview").json()["activity"]
-    assert any(entry["entity_type"] == "PURCHASE" for entry in feed)
+    # 4 Dec 2026: audit.read is not STAFF-assignable, so an older grant gives STAFF no activity feed at all.
+    feed = client.get("/api/dashboard/overview").json().get("activity", [])
     assert "PO-" not in str(feed) and "purchase_order" not in str(feed)
     assert staff_grants(db, world.a.staff) == before
 

@@ -101,10 +101,11 @@ export default function PriceAnalysisPage() {
 
   return (
     <div className="space-y-6 pb-6">
-      <PageHeader eyebrow="Analysis" icon={BarChart3} title="Price Analysis"
+      <PageHeader eyebrow="Inventory reports" icon={BarChart3} title="Price Analysis"
         description="How purchase prices are moving, which supplier is cheapest and where money could be saved."
         actions={<Button variant="secondary" icon={<FileSpreadsheet size={15} aria-hidden />} loading={exporting}
           disabled={!report || loading || incomplete || !!error} onClick={() => void exportExcel()}>Download Excel</Button>} />
+
 
       <Card className="p-4">
         <PeriodFilter value={period} onChange={setPeriod} />

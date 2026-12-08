@@ -55,3 +55,18 @@ Werkzeug==3.1.9
 XlsxWriter==3.3.1
 pgvector==0.5.1
 google-genai==3.0.0
+# Automation engine (M10): Celery workers and Beat with a Redis broker.
+celery==5.7.0
+kombu==5.7.0
+redis==8.1.0
+amqp==5.4.2
+billiard==4.3.2
+vine==5.1.0
+click-didyoumean==0.3.1
+click-plugins==1.1.1.2
+click-repl==0.4.1
+prompt_toolkit==3.0.53
+python-dateutil==2.9.0.post0
+six==1.17.0
+wcwidth==0.9.4
+tzlocal==5.4.5

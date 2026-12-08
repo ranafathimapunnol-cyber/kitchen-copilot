@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { MapPin, Pencil, Phone, Plus, Truck, User } from "lucide-react";
+import { MapPin, Pencil, Phone, Plus, Trash2, Truck, User } from "lucide-react";
 
 import { api } from "@/lib/api/client";
 import { errorMessage, formatDay } from "@/lib/payments";
@@ -12,6 +12,7 @@ import Badge from "@/components/ui/Badge";
 import Button from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
 import { Field, SelectInput, TextArea, TextInput } from "@/components/ui/Field";
+import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import IconButton from "@/components/ui/IconButton";
 import Modal from "@/components/ui/Modal";
 import PageHeader from "@/components/ui/PageHeader";
@@ -30,6 +31,25 @@ export default function SupplierDirectoryPage() {
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState<Status>("active");
   const [editing, setEditing] = useState<{ supplier: SimpleSupplier | null } | null>(null);
+  const [deleting, setDeleting] = useState<SimpleSupplier | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const toast = useToast();
+
+  async function confirmDelete() {
+    if (!deleting) return;
+    setDeleteBusy(true);
+    try {
+      await api.delete(`/api/inventory/suppliers/${deleting.id}`);
+      toast.success(`${deleting.name} deleted.`);
+      setDeleting(null);
+      await load();
+    } catch (err: unknown) {
+      toast.error(errorMessage(err, "Unable to delete the supplier."));
+      setDeleting(null);
+    } finally {
+      setDeleteBusy(false);
+    }
+  }
 
   const [reloadKey, setReloadKey] = useState(0);
   const load = useCallback(async () => { setReloadKey((k) => k + 1); }, []);
@@ -110,7 +130,10 @@ export default function SupplierDirectoryPage() {
                     <TD>{s.is_active ? <Badge tone="success">Active</Badge> : <Badge tone="neutral">Inactive</Badge>}</TD>
                     {canUpdate && (
                       <TD align="right">
-                        <IconButton size="sm" icon={<Pencil size={15} />} label={`Edit ${s.name}`} onClick={() => setEditing({ supplier: s })} />
+                        <div className="flex justify-end gap-1">
+                          <IconButton size="sm" icon={<Pencil size={15} />} label={`Edit ${s.name}`} onClick={() => setEditing({ supplier: s })} />
+                          <IconButton size="sm" tone="danger" icon={<Trash2 size={15} />} label={`Delete ${s.name}`} onClick={() => setDeleting(s)} />
+                        </div>
                       </TD>
                     )}
                   </TR>
@@ -120,6 +143,9 @@ export default function SupplierDirectoryPage() {
           </Card>
         )}
 
+      <ConfirmDialog open={!!deleting} tone="danger" title="Delete this supplier?" confirmLabel="Delete" busy={deleteBusy}
+        description={deleting ? `${deleting.name} will be deleted. A supplier with purchases or other records cannot be deleted; set it to Inactive instead.` : ""}
+        onConfirm={() => void confirmDelete()} onCancel={() => setDeleting(null)} />
       {editing && <SupplierModal key={editing.supplier?.id ?? "new"} supplier={editing.supplier} onClose={() => setEditing(null)} onSaved={load} />}
     </div>
   );

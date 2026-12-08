@@ -124,8 +124,6 @@ def test_kitchen_manager_cannot_manage_users_or_permissions(client, db, world):
     perm = db.query(Permission).filter_by(permission_code="task.read").one()
     assert client.put(f"/api/authorization/staff/{world.a.staff.id}/permissions",
                       json={"permission_ids": [perm.id]}).status_code == 403
-    assert client.post("/api/tasks", json={"title": "Count rice", "category": "STOCK_COUNT",
-                                           "assigned_to": world.a.staff.id}).status_code == 403
 
 
 def test_kitchen_manager_cannot_delete_items_and_stocked_items_are_protected(client, kitchen):
@@ -163,7 +161,8 @@ def test_staff_permission_gates(client, db, world):
     assert client.get("/api/receipts").status_code == 403
     assert client.get("/api/reports/catalog").status_code == 403
     assert client.get("/api/agent/status").status_code == 403
-    assert client.get("/api/tasks").status_code == 403
+    # 3 Dec 2026: everyone sees the tasks assigned to them, without a grant.
+    assert client.get("/api/tasks").status_code == 200
     for code in ("goods_receipt.read", "report.read", "copilot.read", "task.read"):
         grant(db, staff, admin, code)
     assert client.get("/api/receipts").status_code == 200
@@ -229,9 +228,9 @@ def test_task_visibility_and_isolation(client, db, world):
     act_as(client, a.admin)
     mine = new_task(client, a.staff.id)
     theirs = new_task(client, other.id, title="Clean the store room", category="CLEANING")
-    # Only STAFF of this campus can be assignees.
-    assert client.post("/api/tasks", json={"title": "Wrong", "category": "GENERAL", "assigned_to": a.manager.id}).status_code == 422
+    # Assignees are active STAFF (or, by an Admin, Kitchen Managers) of this campus.
     assert client.post("/api/tasks", json={"title": "Wrong", "category": "GENERAL", "assigned_to": b.staff.id}).status_code == 422
+    assert client.post("/api/tasks", json={"title": "Wrong", "category": "GENERAL", "assigned_to": a.admin.id}).status_code == 422
 
     act_as(client, a.staff)
     assert [t["id"] for t in ok(client.get("/api/tasks"))["items"]] == [mine["id"]]
@@ -240,7 +239,7 @@ def test_task_visibility_and_isolation(client, db, world):
 
     act_as(client, a.manager)
     assert {t["id"] for t in ok(client.get("/api/tasks"))["items"]} == {mine["id"], theirs["id"]}
-    assert client.post(f"/api/tasks/{mine['id']}/status", json={"status": "DONE", "version": 1}).status_code == 403
+    assert ok(client.get("/api/tasks", params={"mine": True}))["items"] == []     # none assigned to the manager
 
     act_as(client, b.admin)
     assert ok(client.get("/api/tasks"))["items"] == []

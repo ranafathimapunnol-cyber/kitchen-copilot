@@ -82,8 +82,10 @@
   --color-red-800: #6e2d26;
 
   /* Typography */
-  --font-sans: var(--font-inter), system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  --font-display: var(--font-fraunces), Georgia, "Times New Roman", serif;
+  --font-sans: var(--font-geist), "Geist", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  /* Headings use the text face (5 Dec 2026: a cleaner, quieter UI). */
+  --font-display: var(--font-geist), "Geist", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 
   /* Shape and depth */
   --radius-xl: 0.875rem;
@@ -131,6 +133,15 @@
 /* DARK THEME */
 :root[data-theme="dark"] {
   color-scheme: dark;
+
+  --color-cat-1: #338ced;
+  --color-cat-2: #e76624;
+  --color-cat-3: #00a888;
+  --color-cat-4: #d28e05;
+  --color-cat-5: #e24d8b;
+  --color-cat-6: #0aac23;
+  --color-cat-7: #9887ef;
+  --color-cat-8: #eb6263;
 
   --color-white: #202522;
   --color-sand: #292f2a;
@@ -196,6 +207,24 @@
 
 :root {
   color-scheme: light;
+  /* Categorical chart palette (5 Dec 2026): fixed order, never cycled.
+   * Validated on #fafaf7 (light) and #202522 (dark): lightness band, chroma
+   * floor, CVD separation (worst adjacent dE 11.8 light / 10.1 dark) and
+   * normal-vision floor all pass. In light mode slots 2-5 are under 3:1
+   * against the card, so every chart using them shows its values as text. */
+  --color-cat-1: #257de0;
+  --color-cat-2: #f47230;
+  --color-cat-3: #00b894;
+  --color-cat-4: #f2a600;
+  --color-cat-5: #ee7fac;
+  --color-cat-6: #008a17;
+  --color-cat-7: #6a4ce2;
+  --color-cat-8: #ec4647;
+  /* Status (reserved: never a series colour). */
+  --color-status-good: #0aac23;
+  --color-status-warning: #fbb315;
+  --color-status-critical: #dc3c3d;
+
   --background: var(--color-slate-50);
   --foreground: var(--color-slate-900);
 }
@@ -246,7 +275,7 @@ h3 {
 .font-display {
   font-family: var(--font-display);
   font-optical-sizing: auto;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.02em;
 }
 
 * {
@@ -283,6 +312,31 @@ dialog[open]::backdrop {
   animation: var(--animate-fade-in);
 }
 
+/* Public landing page (7 Dec 2026): a gentle rise on load, and sections
+ * that rise into view where the browser supports scroll timelines. */
+.kc-rise {
+  animation: kc-rise 700ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@supports (animation-timeline: view()) {
+  .kc-reveal {
+    animation: kc-rise linear both;
+    animation-timeline: view();
+    animation-range: entry 0% entry 40%;
+  }
+}
+
+@keyframes kc-rise {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
@@ -295,6 +349,11 @@ dialog[open]::backdrop {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+
+  .kc-rise,
+  .kc-reveal {
+    animation: none !important;
   }
 }
 

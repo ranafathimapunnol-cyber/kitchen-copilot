@@ -759,29 +759,3 @@ def test_list_filters_and_status_counts(client, db, out):
 # ============================================================
 # PLANNED VS ACTUAL (PLAN08, received side)
 # ============================================================
-
-def test_planned_vs_actual_shows_received_outsourced_food(client, db, out):
-    """PLAN08 criterion 3: the meal record's planning panel compares the plan
-    with prepared and received food; received outsourced food is listed as
-    its own kind with the received quantity (outsourced items stay
-    unplannable, P8-6 deferred)."""
-    from tests.test_planning import approved, new_plan
-
-    a = out.a
-    act_as(client, a.manager)
-    a.item.item_kind = "RAW"
-    db.commit()
-    approved(client, a.item, "150", a.g, a.biryani)
-    plan = ok(new_plan(client, a, [a.item], headcount=100), 201)
-    ok(client.post(f"/api/meal-plans/{plan['id']}/approve"))
-    order = placed(client, a, session=a.lunch)
-    deliver(client, order, [(a.idli, "100", "0", None)])
-    record = created(client, a, session=a.lunch)
-    dishes = record["planning"]["comparison"]["dishes"]
-    received = next(d for d in dishes if d["dish_name"] == "Idli set")
-    assert received["kind"] == "RECEIVED" and received["received_quantity"] == "100.000"
-    assert received["prepared_quantity"] == "0.000" and received["unit_symbol"] == "plate"
-    refused = client.post("/api/portion-standards", json={"menu_id": a.biryani.id, "item_id": a.idli.id,
-                                                          "quantity_per_person": "1", "unit_id": a.plate.id,
-                                                          "effective_from": today()})
-    assert refused.status_code == 422 and "outsourced" in refused.text.lower()

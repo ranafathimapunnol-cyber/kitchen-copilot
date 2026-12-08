@@ -45,8 +45,9 @@ from app.api.routes.master_data import record_audit
 from app.core.clock import campus_today
 from app.db.session import get_db
 from app.models.master_data import Supplier
-from app.models.purchases import Purchase, SupplierPayment
+from app.models.purchases import Purchase, PurchaseItem, PurchaseOrder, SupplierPayment
 from app.models.user import User
+from app.services.operations import sync_after_change
 
 router = APIRouter(tags=["Supplier Payments"])
 
@@ -136,14 +137,29 @@ def payment_status(grand_total: Decimal, paid: Decimal) -> str:
     return "PARTIALLY_PAID"
 
 
+VERIFICATION_STATES = ("DRAFT", "PENDING", "VERIFIED", "REJECTED")
+
+
+def verification_of(purchase: Purchase) -> str:
+    """DRAFT / PENDING / VERIFIED / REJECTED, or NOT_REVIEWED for a bill
+    recorded before verification existed (M9). Never a payment state."""
+    return purchase.verification_status or "NOT_REVIEWED"
+
+
 def bill_balance(
-    purchase: Purchase, paid, supplier_name: str | None = None
+    purchase: Purchase, paid, supplier_name: str | None = None, extras: dict | None = None,
+    detailed: bool = False,
 ) -> dict:
+    """A bill's balance. `detailed` adds the M9 fields (due date, tax,
+    verification, order link) for the bill list and bill screen; other
+    callers keep the original shape."""
     grand_total = money(purchase.grand_total)
     paid = money(paid)
     difference = grand_total - paid
+    outstanding = max(difference, ZERO)
+    extras = extras or {}
 
-    return {
+    base = {
         "purchase_id": purchase.id,
         "supplier_id": purchase.supplier_id,
         "supplier_name": supplier_name,
@@ -154,6 +170,24 @@ def bill_balance(
         "outstanding": money_text(max(difference, ZERO)),
         "overpaid": money_text(max(-difference, ZERO)),
         "payment_status": payment_status(grand_total, paid),
+    }
+    if not detailed:
+        return base
+    return {
+        # M9 (5 Dec 2026): due date, tax, verification and order link. The
+        # payment status is unchanged; "overdue" is shown beside it.
+        "due_date": purchase.due_date.isoformat() if purchase.due_date else None,
+        "overdue": bool(purchase.due_date and purchase.due_date < today() and outstanding > 0),
+        "subtotal": money_text(purchase.subtotal),
+        "tax_amount": money_text(purchase.tax_amount or 0),
+        "discount": money_text(purchase.discount),
+        "extra_charges": money_text(purchase.extra_charges),
+        "verification_status": verification_of(purchase),
+        "purchase_order_id": purchase.purchase_order_id,
+        "purchase_order_number": extras.get("order_number"),
+        "item_count": extras.get("item_count", 0),
+        "created_by_name": extras.get("created_by_name"),
+        **base,
     }
 
 
@@ -404,6 +438,7 @@ def record_supplier_payment(
 
         db.commit()
         db.refresh(payment)
+        sync_after_change(db, user.campus_id)  # payment tracking task (5 Dec 2026)
 
     except IntegrityError:
         db.rollback()
@@ -447,7 +482,7 @@ def list_bill_payments(
     paid = money(sum((money(p.amount) for p, _name in rows), ZERO))
 
     return {
-        "bill": bill_balance(purchase, paid, supplier_name_for(db, purchase)),
+        "bill": bill_balance(purchase, paid, supplier_name_for(db, purchase), detailed=True),
         "payments": [serialize_payment(p, name) for p, name in rows],
     }
 
@@ -556,6 +591,67 @@ def list_supplier_payments(
 # Permission: purchase_bill.read
 # ============================================================
 
+def bill_extras(db: Session, campus_id: int, purchases: list[Purchase]) -> dict[int, dict]:
+    """Item count, order number and creator of each bill, in three queries
+    for the whole page (no query per bill)."""
+    from app.models.user import User as UserModel
+
+    ids = [p.id for p in purchases]
+    if not ids:
+        return {}
+    counts = dict(db.query(PurchaseItem.purchase_id, func.count(PurchaseItem.id))
+                  .filter(PurchaseItem.campus_id == campus_id, PurchaseItem.purchase_id.in_(ids))
+                  .group_by(PurchaseItem.purchase_id))
+    order_ids = {p.purchase_order_id for p in purchases if p.purchase_order_id}
+    orders = dict(db.query(PurchaseOrder.id, PurchaseOrder.order_number)
+                  .filter(PurchaseOrder.campus_id == campus_id, PurchaseOrder.id.in_(order_ids))) if order_ids else {}
+    user_ids = {p.created_by for p in purchases}
+    names = dict(db.query(UserModel.id, UserModel.full_name).filter(UserModel.id.in_(user_ids))) if user_ids else {}
+    return {p.id: {"item_count": counts.get(p.id, 0), "order_number": orders.get(p.purchase_order_id),
+                   "created_by_name": names.get(p.created_by)} for p in purchases}
+
+
+BILL_SORTS = {
+    "date": lambda paid: Purchase.purchase_date,
+    "due": lambda paid: Purchase.due_date,
+    "total": lambda paid: Purchase.grand_total,
+    "outstanding": lambda paid: Purchase.grand_total - paid,
+    "invoice": lambda paid: func.lower(Purchase.invoice_number),
+}
+
+
+def filter_bills(query, paid, *, supplier_id=None, open_only=False, date_from=None, date_to=None,
+                 verification=None, payment=None, purchase_order_id=None, linked=None):
+    """The bill filters shared by the list and its summary cards."""
+    if supplier_id is not None:
+        query = query.filter(Purchase.supplier_id == supplier_id)
+    if open_only:
+        query = query.filter(Purchase.grand_total - paid > 0)
+    if date_from is not None:
+        query = query.filter(Purchase.purchase_date >= date_from)
+    if date_to is not None:
+        query = query.filter(Purchase.purchase_date <= date_to)
+    if verification == "NOT_REVIEWED":
+        query = query.filter(Purchase.verification_status.is_(None))
+    elif verification:
+        query = query.filter(Purchase.verification_status == verification)
+    if payment == "UNPAID":
+        query = query.filter(paid <= 0, Purchase.grand_total > 0)
+    elif payment == "PARTIALLY_PAID":
+        query = query.filter(paid > 0, paid < Purchase.grand_total)
+    elif payment == "PAID":
+        query = query.filter(paid >= Purchase.grand_total)
+    elif payment == "OVERDUE":
+        query = query.filter(Purchase.due_date < today(), Purchase.grand_total - paid > 0)
+    if purchase_order_id is not None:
+        query = query.filter(Purchase.purchase_order_id == purchase_order_id)
+    if linked is True:
+        query = query.filter(Purchase.purchase_order_id.is_not(None))
+    elif linked is False:
+        query = query.filter(Purchase.purchase_order_id.is_(None))
+    return query
+
+
 @router.get("/api/supplier-balances/bills")
 def list_bill_balances(
     supplier_id: int | None = Query(default=None, gt=0),
@@ -563,6 +659,12 @@ def list_bill_balances(
     date_from: date | None = Query(default=None),
     date_to: date | None = Query(default=None),
     search: str | None = Query(default=None, max_length=100),
+    verification: Literal["DRAFT", "PENDING", "VERIFIED", "REJECTED", "NOT_REVIEWED"] | None = Query(default=None),
+    payment: Literal["UNPAID", "PARTIALLY_PAID", "PAID", "OVERDUE"] | None = Query(default=None),
+    purchase_order_id: int | None = Query(default=None, gt=0),
+    linked: bool | None = Query(default=None),
+    sort: Literal["date", "due", "total", "outstanding", "invoice"] = Query(default="date"),
+    direction: Literal["asc", "desc"] = Query(default="desc"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(
         default=DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE
@@ -584,15 +686,9 @@ def list_bill_balances(
         .outerjoin(paid_sq, paid_sq.c.purchase_id == Purchase.id)
         .filter(Purchase.campus_id == user.campus_id)
     )
-
-    if supplier_id is not None:
-        query = query.filter(Purchase.supplier_id == supplier_id)
-    if open_only:
-        query = query.filter(Purchase.grand_total - paid > 0)
-    if date_from is not None:
-        query = query.filter(Purchase.purchase_date >= date_from)
-    if date_to is not None:
-        query = query.filter(Purchase.purchase_date <= date_to)
+    query = filter_bills(query, paid, supplier_id=supplier_id, open_only=open_only, date_from=date_from,
+                         date_to=date_to, verification=verification, payment=payment,
+                         purchase_order_id=purchase_order_id, linked=linked)
 
     term = search.strip() if search else ""
     if term:
@@ -619,18 +715,71 @@ def list_bill_balances(
             (Supplier.id == Purchase.supplier_id)
             & (Supplier.campus_id == user.campus_id),
         )
-        .order_by(Purchase.purchase_date.desc(), Purchase.id.desc())
+        .order_by(*sort_order(sort, direction, paid))
         .offset((page - 1) * page_size)
         .limit(page_size)
         .all()
     )
+    extras = bill_extras(db, user.campus_id, [purchase for purchase, _paid, _name in rows])
 
     return {
         "items": [
-            bill_balance(purchase, bill_paid, supplier_name)
+            bill_balance(purchase, bill_paid, supplier_name, extras.get(purchase.id), detailed=True)
             for purchase, bill_paid, supplier_name in rows
         ],
         **page_meta(total, page, page_size),
+    }
+
+
+def sort_order(sort: str, direction: str, paid) -> list:
+    column = BILL_SORTS[sort](paid)
+    ordered = column.asc() if direction == "asc" else column.desc()
+    # Bills without a due date go last either way; the id keeps pages stable.
+    nulls = [Purchase.due_date.is_(None)] if sort == "due" else []
+    return [*nulls, ordered, Purchase.id.desc() if direction == "desc" else Purchase.id.asc()]
+
+
+@router.get("/api/supplier-balances/summary")
+def bill_summary(
+    supplier_id: int | None = Query(default=None, gt=0),
+    date_from: date | None = Query(default=None),
+    date_to: date | None = Query(default=None),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("purchase_bill.read")),
+):
+    """The Supplier Bills summary cards, in one aggregate query. Amounts are
+    exact two-place decimal strings."""
+    if date_from and date_to and date_from > date_to:
+        raise HTTPException(status_code=422, detail="date_from cannot be after date_to.")
+    paid_sq = bill_paid_subquery(db, user.campus_id)
+    paid = func.coalesce(paid_sq.c.paid, 0)
+    outstanding = case((Purchase.grand_total - paid > 0, Purchase.grand_total - paid), else_=0)
+    month_start = today().replace(day=1)
+    base = (db.query(Purchase).outerjoin(paid_sq, paid_sq.c.purchase_id == Purchase.id)
+            .filter(Purchase.campus_id == user.campus_id))
+    base = filter_bills(base, paid, supplier_id=supplier_id, date_from=date_from, date_to=date_to)
+    row = base.with_entities(
+        func.count(Purchase.id),
+        func.coalesce(func.sum(Purchase.grand_total), 0),
+        func.coalesce(func.sum(paid), 0),
+        func.coalesce(func.sum(outstanding), 0),
+        func.count(case((((Purchase.due_date < today()) & (Purchase.grand_total - paid > 0)), Purchase.id))),
+        func.coalesce(func.sum(case((((Purchase.due_date < today()) & (Purchase.grand_total - paid > 0)),
+                                     Purchase.grand_total - paid), else_=0)), 0),
+        func.count(case((((paid > 0) & (paid < Purchase.grand_total)), Purchase.id))),
+        func.count(case((Purchase.verification_status == "PENDING", Purchase.id))),
+        func.count(case((Purchase.purchase_date >= month_start, Purchase.id))),
+    ).one()
+    return {
+        "total_bills": row[0],
+        "total_billed": money_text(row[1]),
+        "amount_paid": money_text(row[2]),
+        "outstanding": money_text(row[3]),
+        "overdue_bills": row[4],
+        "overdue_amount": money_text(row[5]),
+        "partially_paid_bills": row[6],
+        "awaiting_verification": row[7],
+        "recorded_this_month": row[8],
     }
 
 

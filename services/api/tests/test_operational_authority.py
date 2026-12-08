@@ -73,6 +73,10 @@ MODULES = {
     "report": ("Reports", ["READ"]),
     "task": ("Tasks", ["READ", "UPDATE"]),
     "copilot": ("Kitchen Copilot", ["READ"]),
+    # Added by migration f6b2d8e4a1c9 (M6).
+    "alert": ("Alerts", ["READ", "ACKNOWLEDGE", "RESOLVE"]),
+    "alert_rule": ("Alert Rules", ["READ", "CREATE", "UPDATE", "DELETE"]),
+    "notification": ("Notifications", ["READ", "UPDATE"]),
 }
 
 OPERATIONAL_READS = [
@@ -269,7 +273,9 @@ def test_manager_holds_every_operational_permission(client, world):
     # Owner request 27 Nov 2026: the Kitchen Manager has every operational
     # code except task.update (updating task status is the assigned Staff's
     # job; assigning tasks is the Admin's).
-    assert manager_codes == admin_codes - {"task.update"}
+    # 4 Dec 2026: meal plans were removed; their permission rows stay as
+    # history but are no longer part of the Kitchen Manager's set.
+    assert manager_codes == admin_codes - {"task.update", "meal_plan.create", "meal_plan.read", "meal_plan.update"}
     assert {"purchase_bill.create", "purchase_bill.read", "purchase_bill.update",
             "purchase_order.create", "purchase_order.read",
             "purchase_order.update", "audit.read"} <= manager_codes
@@ -814,10 +820,11 @@ def test_bill_activity_shows_only_to_bill_readers(client, db, world):
         grant(db, world.a.staff, world.a.admin, code)
     act_as(client, world.a.staff)
 
-    feed = client.get("/api/dashboard/overview").json()["activity"]
-    types = {e["entity_type"] for e in feed}
-    assert "CATEGORY" in types
-    assert not types & {"PURCHASE", "SUPPLIER_PAYMENT"}
+    # 4 Dec 2026: audit.read is not STAFF-assignable, so an older grant gives STAFF no activity feed at all.
+    overview = client.get("/api/dashboard/overview").json()
+    assert "activity" not in overview
+    types = {e["entity_type"] for e in overview.get("activity", [])}
+    assert not types & {"PURCHASE", "SUPPLIER_PAYMENT", "CATEGORY"}
 
 
 # ============================================================

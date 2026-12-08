@@ -77,9 +77,21 @@ const PATH_PERMISSIONS: Record<string, string | string[]> = {
   // KITCHEN_MANAGER hold it; STAFF by assignment).
   "/dashboard/reports": "report.read",
 
-  // Staff tasks (27 Nov 2026): ADMIN manages; KITCHEN_MANAGER reads all;
-  // STAFF with task.read see their own.
-  "/dashboard/tasks": "task.read",
+  // Daily meal log (3 Dec 2026): meal.read lists, meal.create records.
+  "/dashboard/daily-meals": ["meal.read", "meal.create"],
+  // Navigation of 4 Dec 2026: the new pages follow the codes of the data
+  // they show; the API checks the same.
+  "/dashboard/operational-alerts": "alert.read",
+  // Kitchen Copilot approval requests (4 Dec 2026): whoever may use Copilot
+  // (ADMIN and KITCHEN_MANAGER always; STAFF with copilot.read); the API
+  // shows each person their own requests and those they may decide.
+  "/dashboard/approvals": "copilot.read",
+  "/dashboard/daily-menu": "menu.read",
+  "/dashboard/analysis/headcount": "meal.read",
+  "/dashboard/analysis/inventory": "inventory.read",
+  "/dashboard/analysis/purchases": "purchase_bill.read",
+  "/dashboard/analysis/outsourced": "outsourced_food.read",
+  "/dashboard/analysis/consumption": "consumption.read",
 
   // Kitchen Copilot (27 Nov 2026): STAFF need copilot.read; ADMIN and
   // KITCHEN_MANAGER hold it.
@@ -100,6 +112,21 @@ const PATH_PERMISSIONS: Record<string, string | string[]> = {
   "/dashboard/consumption": "consumption.create",
   "/dashboard/cost-tracking": "purchase_bill.read",
   "/dashboard/price-analysis": "purchase_bill.read",
+
+  // Inventory > Waste, Reports and Ledger (1 Dec 2026). Recording waste
+  // needs waste_tracking.create, checked on the page and by the API.
+  "/dashboard/waste": "waste_tracking.read",
+  "/dashboard/inventory-reports": "inventory.read",
+  "/dashboard/ledger": "inventory.read",
+
+  // Alerts and alert rules (1 Dec 2026, migration f6b2d8e4a1c9): STAFF may be
+  // assigned alert.read and alert_rule.read; ADMIN and KITCHEN_MANAGER hold
+  // them. Acknowledge, resolve and rule changes are checked on the page and
+  // by the API. Actions (history and email retries) stay role-only below.
+  "/dashboard/alerts": "alert.read",
+  "/dashboard/alert-rules": "alert_rule.read",
+  // Automation engine (M10): templates are read by anyone who reads rules.
+  "/dashboard/alert-templates": "alert_rule.read",
 };
 
 // Pages decided by role, not by an assignable code. Opening stock is
@@ -110,10 +137,28 @@ const ROLE_PATHS: Record<string, string[]> = {
   // only. The planning codes (portion_standard.*, meal_plan.*) are not
   // STAFF-assignable, and the API refuses STAFF whatever grants exist.
   "/dashboard/portion-standards": ["ADMIN", "KITCHEN_MANAGER"],
-  "/dashboard/meal-plans": ["ADMIN", "KITCHEN_MANAGER"],
   // Outsourced orders are created by ADMIN and KITCHEN_MANAGER only, whatever
   // outsourced_food.* grants STAFF hold (Stage 8a, P8-3 option b).
   "/dashboard/outsourced-food/new": ["ADMIN", "KITCHEN_MANAGER"],
+  // Kitchen operations (1 Dec 2026, migration d9f1b3a7c5e2): the staff
+  // roster, alerts and kitchen reports are ADMIN and KITCHEN_MANAGER work;
+  // the API checks the same roles. Not STAFF-assignable.
+  "/dashboard/kitchen-staff": ["ADMIN", "KITCHEN_MANAGER"],
+  "/dashboard/alert-actions": ["ADMIN", "KITCHEN_MANAGER"],
+  // Automation engine (M10): email history, SMTP and execution history.
+  "/dashboard/alert-emails": ["ADMIN", "KITCHEN_MANAGER"],
+  "/dashboard/alert-history": ["ADMIN", "KITCHEN_MANAGER"],
+  "/dashboard/kitchen-reports": ["ADMIN", "KITCHEN_MANAGER"],
+  // Headcount (1 Dec 2026): ADMIN and KITCHEN_MANAGER; the list API also
+  // needs meal.read, which both hold. STAFF permissions are unchanged.
+  "/dashboard/headcount": ["ADMIN", "KITCHEN_MANAGER"],
+  // Tasks (3 Dec 2026): everyone on a campus sees the tasks assigned to
+  // them; ADMIN and KITCHEN_MANAGER assign. The API checks the same.
+  "/dashboard/tasks": ["ADMIN", "KITCHEN_MANAGER", "STAFF"],
+  // System-generated tasks are worked by ADMIN and KITCHEN_MANAGER (M8).
+  "/dashboard/system-tasks": ["ADMIN", "KITCHEN_MANAGER"],
+  // Administration pages (campus, ERP and system settings): ADMIN only.
+  "/dashboard/admin": ["ADMIN"],
   // Stage 10: campus user accounts are managed by the campus ADMIN only.
   "/dashboard/users": ["ADMIN"],
   // Everyone signed in manages their own sessions.

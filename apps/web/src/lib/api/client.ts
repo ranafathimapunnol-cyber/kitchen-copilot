@@ -1,5 +1,7 @@
 
 import { fileNameFromDisposition } from "@/lib/reportExport";
+import { loginPathFor, readPortalHint } from "@/lib/platformPortal";
+import { gatewayMessage } from "./gateway";
 
 const API_BASE_URL =
   process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000";
@@ -50,7 +52,27 @@ async function getCsrfToken(): Promise<string> {
   return csrfToken;
 }
 
+const CSRF_REFUSAL = "CSRF token missing or invalid.";
+
+/** Sends once; if the API refuses only because the cached CSRF token no
+ * longer matches the cookie (another tab or app on the same host issued a
+ * new one), fetches a fresh token and sends once more. Any other 403 is
+ * returned unchanged. */
 async function sendRequest(
+  endpoint: string,
+  options: ApiOptions = {},
+): Promise<Response> {
+  const response = await sendOnce(endpoint, options);
+  if (response.status !== 403 || !["POST", "PUT", "PATCH", "DELETE"].includes((options.method || "GET").toUpperCase())) {
+    return response;
+  }
+  const detail = await response.clone().json().then((b: { detail?: unknown }) => b?.detail, () => null);
+  if (detail !== CSRF_REFUSAL) return response;
+  clearCsrfToken();
+  return sendOnce(endpoint, options);
+}
+
+async function sendOnce(
   endpoint: string,
   options: ApiOptions = {},
 ): Promise<Response> {
@@ -89,7 +111,7 @@ async function sendRequest(
 }
 
 async function getErrorMessage(response: Response): Promise<string> {
-  const fallback = `Request failed (${response.status})`;
+  const fallback = gatewayMessage(response.status) ?? `Request failed (${response.status})`;
 
   try {
     const data: unknown = await response.json();
@@ -203,7 +225,8 @@ export async function apiRequest<T>(
   // on the platform sign-in page.
   if (endpoint.startsWith(PLATFORM_PREFIX)) {
     if (response.status === 401 && endpoint !== PLATFORM_LOGIN && endpoint !== "/api/platform/auth/me") {
-      redirectToLogin("/platform/login");
+      // Back to the page this browser signed in on (platform or organisation).
+      redirectToLogin(loginPathFor(readPortalHint()));
     }
   }
 
@@ -227,7 +250,11 @@ export async function apiRequest<T>(
   }
 
   if (!response.ok) {
-    throw new Error(await getErrorMessage(response));
+    // The HTTP status rides along so pages can tell "not permitted" (403)
+    // from a failure; the message is unchanged.
+    const error = new Error(await getErrorMessage(response)) as Error & { status?: number };
+    error.status = response.status;
+    throw error;
   }
 
   if (response.status === 204) {
@@ -273,6 +300,43 @@ export async function apiDownload(
       response.headers.get("Content-Disposition"),
     ),
   };
+}
+
+/** POSTs and reads the answer as server-sent events, calling `onEvent` for
+ * each one as it arrives. Errors before the stream starts (validation,
+ * rate limits, an expired session) throw like any request. */
+export async function apiStream(
+  endpoint: string,
+  body: unknown,
+  onEvent: (event: string, data: unknown) => void,
+): Promise<void> {
+  const { parseSse } = await import("@/lib/sse");
+  const token = await getCsrfToken();
+  const response = await fetch(`${API_BASE_URL}${endpoint}`, {
+    method: "POST",
+    credentials: "include",
+    cache: "no-store",
+    headers: { Accept: "text/event-stream", "Content-Type": "application/json", "X-CSRF-Token": token },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok || !response.body) {
+    const error = new Error(await getErrorMessage(response)) as Error & { status?: number };
+    error.status = response.status;
+    throw error;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const { events, rest } = parseSse(buffer);
+    buffer = rest;
+    events.forEach((e) => onEvent(e.event, e.data));
+  }
+  const { events } = parseSse(buffer + "\n\n");
+  events.forEach((e) => onEvent(e.event, e.data));
 }
 
 export const api = {

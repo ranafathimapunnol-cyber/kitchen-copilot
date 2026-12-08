@@ -24,7 +24,11 @@ OBJECT_KEY = re.compile(r"^campus-\d+/bill-\d+/[0-9a-f]{32}\.(pdf|jpg|png|webp)$
 # campus-<id>/branding/<logo|photo>-<32 hex chars>.<png|jpg> (campus logo and photo)
 BRANDING_KEY = re.compile(r"^campus-\d+/branding/(logo|photo)-[0-9a-f]{32}\.(png|jpg)$")
 # campus-<id>/items/item-<32 hex chars>.png (item pictures)
+# Organisation logo and cover photo (migration b8e2d4f6a1c3).
+ORG_BRANDING_KEY = re.compile(r"^organization-\d+/branding/(logo|photo)-[0-9a-f]{32}\.(png|jpg)$")
 ITEM_KEY = re.compile(r"^campus-\d+/items/item-[0-9a-f]{32}\.png$")
+# campus-<id>/tasks/task-<id>-<32 hex chars>.<ext> (task attachments, M8)
+TASK_KEY = re.compile(r"^campus-\d+/tasks/task-\d+-[0-9a-f]{32}\.(pdf|jpg|png|webp)$")
 
 
 class StorageNotConfigured(RuntimeError):
@@ -49,7 +53,8 @@ class LocalAttachmentStorage:
         self.root = Path(root).expanduser().resolve()
 
     def _path(self, key: str) -> Path:
-        if not (OBJECT_KEY.fullmatch(key) or BRANDING_KEY.fullmatch(key) or ITEM_KEY.fullmatch(key)):
+        if not (OBJECT_KEY.fullmatch(key) or BRANDING_KEY.fullmatch(key) or ITEM_KEY.fullmatch(key)
+                or TASK_KEY.fullmatch(key) or ORG_BRANDING_KEY.fullmatch(key)):
             raise ValueError("Invalid attachment key.")
         path = (self.root / key).resolve()
         if self.root not in path.parents:

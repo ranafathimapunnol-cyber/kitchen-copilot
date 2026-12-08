@@ -281,7 +281,8 @@ def price_item(db: Session, campus_id: int, item_id: int, date_from: date, date_
             "unit": look["units"].get(item.standard_unit_id) if item else None,
             "suppliers": compare,
             "history": [{"date": l["purchase_date"].isoformat(), "supplier_name": look["suppliers"].get(l["supplier_id"]),
-                         "invoice_number": l["invoice_number"], "quantity": q(l["standard_quantity"]),
+                         "invoice_number": None if (l["invoice_number"] or "").startswith("NO-INVOICE-") else l["invoice_number"],
+                         "quantity": q(l["standard_quantity"]),
                          "price": m(l["price"]), "line_total": m(l["line_total"])} for l in lines]}
 
 

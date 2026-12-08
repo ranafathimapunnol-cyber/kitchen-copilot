@@ -18,6 +18,10 @@ GUARDED = {
     "e2b7c4d9a5f1": ("e2b7c4d9a5f1_campus_logo_and_photo.py", "KC_AUTHORIZE_MIGRATION"),
     "a7d3e9b1c4f2": ("a7d3e9b1c4f2_one_admin_tasks_permissions.py", "KC_AUTHORIZE_MIGRATION"),
     "c3e8a5f1b7d9": ("c3e8a5f1b7d9_simplified_operations.py", "KC_AUTHORIZE_MIGRATION"),
+    "d9f1b3a7c5e2": ("d9f1b3a7c5e2_kitchen_operations.py", "KC_AUTHORIZE_MIGRATION"),
+    "f6b2d8e4a1c9": ("f6b2d8e4a1c9_alert_notification_permissions.py", "KC_AUTHORIZE_MIGRATION"),
+    "a1f5c7e3b9d2": ("a1f5c7e3b9d2_meals_tasks_remove_feedback.py", "KC_AUTHORIZE_MIGRATION"),
+    "b2c6d8f0a4e1": ("b2c6d8f0a4e1_task_sources_comments_attachments.py", "KC_AUTHORIZE_MIGRATION"),
 }
 
 

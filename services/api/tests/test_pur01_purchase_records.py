@@ -473,8 +473,9 @@ def test_attachment_activity_is_hidden_from_non_bill_readers(client, db, world, 
 
     admin_feed = client.get("/api/dashboard/overview").json()["activity"]
     assert "PURCHASE_ATTACHMENT" in {e["entity_type"] for e in admin_feed}
+    # 4 Dec 2026: audit.read is not STAFF-assignable, so an older grant gives STAFF no activity feed at all.
     act_as(client, world.a.staff)
-    staff_feed = client.get("/api/dashboard/overview").json()["activity"]
+    staff_feed = client.get("/api/dashboard/overview").json().get("activity", [])
     assert "PURCHASE_ATTACHMENT" not in {e["entity_type"] for e in staff_feed}
 
 

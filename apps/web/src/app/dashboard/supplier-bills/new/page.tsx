@@ -7,9 +7,12 @@ import { useSearchParams } from "next/navigation";
 import { ArrowLeft, CheckCircle2, ClipboardList, FilePlus2, Plus, Trash2 } from "lucide-react";
 
 import { api } from "@/lib/api/client";
+import { canAccessPath } from "@/lib/auth/permissions";
+import { listHome } from "@/lib/inventory";
 import { ENDPOINTS, billableOrdersEndpoint, duplicateCheckEndpoint } from "@/lib/api/endpoints";
 import { fetchAllRecords } from "@/lib/api/list";
 import {
+  billTax,
   billTotals,
   hasErrors,
   validateBillDraft,
@@ -80,6 +83,8 @@ const emptyDraft = (): BillDraft => ({
   purchaseDate: todayISO(),
   discount: "",
   extraCharges: "",
+  tax: "",
+  dueDate: "",
   remarks: "",
   lines: [emptyLine()],
 });
@@ -115,6 +120,7 @@ function NewSupplierBill() {
   const [submitError, setSubmitError] = useState("");
   const [saved, setSaved] = useState<SupplierBill | null>(null);
   const [paying, setPaying] = useState(false);
+  const billsHome = listHome("bills", canAccessPath(role, "/dashboard/items", permissions));
 
   // Duplicate invoice check (PUR01), against bills already saved for this
   // supplier. An exact match would be refused; a possible match needs the
@@ -327,6 +333,8 @@ function NewSupplierBill() {
         purchase_date: draft.purchaseDate,
         discount: draft.discount.trim() || "0",
         extra_charges: draft.extraCharges.trim() || "0",
+        tax_amount: draft.tax?.trim() || null,
+        due_date: draft.dueDate || null,
         remarks: draft.remarks.trim() || null,
         purchase_order_id: selectedOrder ? selectedOrder.id : null,
         items: draft.lines.map((line) => ({
@@ -350,7 +358,7 @@ function NewSupplierBill() {
 
   const backLink = (
     <Link
-      href="/dashboard/supplier-bills"
+      href={billsHome}
       className="inline-flex h-10 items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 text-sm font-medium text-slate-700 shadow-sm transition-colors hover:border-slate-300 hover:bg-slate-50"
     >
       <ArrowLeft size={15} aria-hidden />
@@ -363,7 +371,7 @@ function NewSupplierBill() {
       eyebrow="Purchasing"
       icon={FilePlus2}
       title="New supplier bill"
-      description="Enter the bill exactly as the supplier issued it. Line totals are quantity × unit rate, worked out to the paisa; discount and extra charges are kept separate."
+      description="Enter the bill exactly as the supplier issued it. Line totals are quantity × unit rate, worked out to the paisa; discount, extra charges and tax are kept separate. A bill never adds stock; goods receipts do."
       actions={backLink}
     />
   );
@@ -537,6 +545,22 @@ function NewSupplierBill() {
                   value={draft.purchaseDate}
                   disabled={saving}
                   onChange={(event) => setField("purchaseDate", event.target.value)}
+                />
+              )}
+            </Field>
+
+            <Field label="Due date" hint="When the bill must be paid. Optional." error={errors?.dueDate}>
+              {({ id, describedBy }) => (
+                <TextInput
+                  id={id}
+                  type="date"
+                  aria-describedby={describedBy}
+                  aria-invalid={Boolean(errors?.dueDate)}
+                  value={draft.dueDate ?? ""}
+                  min={draft.purchaseDate || undefined}
+                  disabled={saving}
+                  onChange={(event) => setField("dueDate", event.target.value)}
+                  data-bill-due-date
                 />
               )}
             </Field>
@@ -766,7 +790,7 @@ function NewSupplierBill() {
         <Card>
           <CardHeader title="Totals" />
           <CardBody className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <Field label="Discount (₹)" error={errors?.discount}>
                 {({ id, describedBy }) => (
                   <TextInput
@@ -799,6 +823,23 @@ function NewSupplierBill() {
                   />
                 )}
               </Field>
+              <Field label="Tax (₹)" error={errors?.tax}>
+                {({ id, describedBy }) => (
+                  <TextInput
+                    id={id}
+                    aria-describedby={describedBy}
+                    aria-invalid={Boolean(errors?.tax)}
+                    inputMode="decimal"
+                    autoComplete="off"
+                    placeholder="0.00"
+                    value={draft.tax ?? ""}
+                    disabled={saving}
+                    onChange={(event) => setField("tax", event.target.value)}
+                    className="tabular-nums"
+                    data-bill-tax
+                  />
+                )}
+              </Field>
             </div>
 
             <dl className="grid grid-cols-2 gap-x-6 gap-y-1.5 self-end text-sm" data-bill-totals>
@@ -808,6 +849,8 @@ function NewSupplierBill() {
               <dd className="text-right tabular-nums">− {formatRupees(totals.discount)}</dd>
               <dt className="text-slate-500">Extra charges</dt>
               <dd className="text-right tabular-nums">+ {formatRupees(totals.extraCharges)}</dd>
+              <dt className="text-slate-500">Tax</dt>
+              <dd className="text-right tabular-nums">+ {formatRupees(billTax(draft))}</dd>
               <div aria-hidden className="col-span-2 my-1 border-t border-slate-200" />
               <dt className="font-semibold text-slate-900">Bill total</dt>
               <dd
@@ -850,7 +893,7 @@ function NewSupplierBill() {
 
         <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
           <Link
-            href="/dashboard/supplier-bills"
+            href={billsHome}
             className="inline-flex h-10 items-center justify-center rounded-lg px-4 text-sm font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900"
           >
             Cancel

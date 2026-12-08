@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 from app.api.dependencies import user_has_permission
 from app.core.clock import campus_timezone, campus_today
 from app.models.campus import Campus
+from app.models.daily_menus import DailyMealRecord
 from app.models.master_data import Category, Item, MealSession, Supplier, Unit
 from app.models.meals import MealDish, MealLeftover, MealRecord
 from app.models.purchases import Purchase, StockMovement, SupplierPayment
@@ -68,10 +69,6 @@ class Report:
 
 def has(code: str):
     return lambda db, user: user_has_permission(db, user, code)
-
-
-def planner(db: Session, user: User) -> bool:
-    return user.role in (UserRole.ADMIN, UserRole.KITCHEN_MANAGER) and user_has_permission(db, user, "meal_plan.read")
 
 
 def col(key, label, kind="text", unit=None):
@@ -455,82 +452,273 @@ def leftovers(db, user, p: Params, lk: Lookups) -> dict:
             "notes": ["“Returned to supplier” is a classification only; no supplier credit is recorded (client question Q6)."]}
 
 
-def planned_vs_actual(db, user, p: Params, lk: Lookups) -> dict:
-    from app.api.routes.planning import Units, comparison, live_record
-    from app.models.planning import MealPlan
+def daily_meals(db, user, p: Params, lk: Lookups) -> dict:
+    """The meal log (Menu → Meal Records, migration a1f5c7e3b9d2)."""
+    labels = {"BREAKFAST": "Breakfast", "LUNCH": "Lunch", "SNACK": "Snacks", "DINNER": "Dinner"}
+    query = db.query(DailyMealRecord).filter(DailyMealRecord.campus_id == user.campus_id,
+                                             DailyMealRecord.meal_date >= p.date_from, DailyMealRecord.meal_date <= p.date_to)
+    rows = [{"meal_date": day_text(r.meal_date), "meal_session": labels.get(r.meal_type, r.meal_type),
+             "menu_item": r.menu_item, "headcount": r.headcount}
+            for r in query.order_by(DailyMealRecord.meal_date, DailyMealRecord.meal_type, func.lower(DailyMealRecord.menu_item))]
+    by_session = defaultdict(int)
+    for r in rows:
+        by_session[r["meal_session"]] += r["headcount"]
+    return {"columns": [col("meal_date", "Date", "date"), col("meal_session", "Meal session"), col("menu_item", "Menu item"),
+                        col("headcount", "Headcount", "number")],
+            "rows": rows,
+            "totals": [{"label": "People served", "value": str(sum(by_session.values())), "kind": "number"}]
+                      + [{"label": label, "value": str(by_session[label]), "kind": "number"} for label in labels.values()
+                         if by_session[label]]}
 
-    query = db.query(MealPlan).filter(MealPlan.campus_id == user.campus_id, MealPlan.status == "APPROVED",
-                                      MealPlan.plan_date >= p.date_from, MealPlan.plan_date <= p.date_to)
-    if p.meal_session_id:
-        query = query.filter(MealPlan.meal_session_id == p.meal_session_id)
-    units = Units(db, user.campus_id)
+
+# ============================================================
+# REPORTS WORKSPACE ADDITIONS (owner request 7 Dec 2026)
+# Rows may carry "_link" (drill-down page); keys starting "_" are never shown
+# or exported.
+# ============================================================
+
+MEAL_NAMES = {"BREAKFAST": "Breakfast", "LUNCH": "Lunch", "SNACK": "Evening snack", "DINNER": "Dinner", "OTHER": "Other"}
+
+
+def manager_only(db, user) -> bool:
+    return user.role in (UserRole.ADMIN, UserRole.KITCHEN_MANAGER)
+
+
+def _people(db, campus_id) -> dict:
+    return dict(db.query(User.id, User.full_name).filter(User.campus_id == campus_id))
+
+
+def waste_entries(db, user, p: Params, lk: Lookups) -> dict:
+    from app.models.waste import WasteItem, WasteRecord
+
+    names = _people(db, user.campus_id)
+    query = (db.query(WasteItem, WasteRecord).join(WasteRecord, WasteRecord.id == WasteItem.waste_record_id)
+             .filter(WasteItem.campus_id == user.campus_id, WasteRecord.waste_date >= p.date_from,
+                     WasteRecord.waste_date <= p.date_to))
+    if p.item_id:
+        query = query.filter(WasteItem.item_id == p.item_id)
     rows = []
-    for plan in query.order_by(MealPlan.plan_date, MealPlan.meal_session_id):
-        record = live_record(db, user.campus_id, plan.plan_date, plan.meal_session_id)
-        result = comparison(db, user, plan, record, units)
-        heads = result.get("headcounts") or {}
-        for item in result.get("items", []):
-            if p.item_id and item["item_id"] != p.item_id:
-                continue
-            rows.append({"plan_date": day_text(plan.plan_date), "meal_session": lk.sessions.get(plan.meal_session_id),
-                         "plan_number": plan.plan_number, "planned_people": plan.expected_headcount,
-                         "served": heads.get("record_actual"), "item": item["item_name"],
-                         "planned": item["planned_quantity"], "actual": item["actual_net_quantity"],
-                         "difference": item["difference"], "unit": item["unit_symbol"],
-                         "record": "No meal record" if record is None else record.status.title()})
-    return {"columns": [col("plan_date", "Date", "date"), col("meal_session", "Meal session"), col("plan_number", "Plan"),
-                        col("planned_people", "Planned people", "number"), col("served", "People served", "number"),
-                        col("item", "Item"), col("planned", "Planned", "qty", "unit"), col("actual", "Actual net usage", "qty", "unit"),
-                        col("difference", "Difference", "qty", "unit"), col("record", "Meal record")],
-            "rows": rows, "totals": [{"label": "Plan lines", "value": str(len(rows)), "kind": "number"}],
-            "notes": ["Approved plans only, against the meal record of the exact date and meal session; actual usage "
-                      "is the closing snapshot once the record is closed. Difference = actual − planned."]}
+    for w, r in query.order_by(WasteRecord.waste_date.desc(), WasteItem.id.desc()):
+        if p.category_id and (lk.items.get(w.item_id) is None or lk.items[w.item_id].category_id != p.category_id):
+            continue
+        rows.append({"waste_date": day_text(r.waste_date), "item": lk.item(w.item_id) or w.food_name,
+                     "category": lk.category_of(w.item_id), "quantity": q(w.quantity), "unit": lk.units.get(w.unit_id),
+                     "reason": (w.waste_reason or "OTHER").replace("_", " ").capitalize(),
+                     "cost": pa.money_text(w.estimated_cost or 0), "recorded_by": names.get(r.recorded_by),
+                     "_link": "/dashboard/waste"})
+    by_reason = defaultdict(lambda: ZERO)
+    for r in rows:
+        by_reason[r["reason"]] += Decimal(r["cost"])
+    return {"columns": [col("waste_date", "Date", "date"), col("item", "Item"), col("category", "Category"),
+                        col("quantity", "Quantity", "qty", "unit"), col("reason", "Reason"),
+                        col("cost", "Estimated cost", "money"), col("recorded_by", "Recorded by")],
+            "rows": rows,
+            "totals": [{"label": "Entries", "value": str(len(rows)), "kind": "number"},
+                       {"label": "Estimated cost", "value": pa.money_text(sum(by_reason.values(), ZERO)), "kind": "money"},
+                       *[{"label": k, "value": pa.money_text(v), "kind": "money"}
+                         for k, v in sorted(by_reason.items(), key=lambda x: -x[1])[:3]]],
+            "notes": ["Estimated cost uses each item's weighted average purchase cost on the waste date."]}
 
 
-# ============================================================
-# CATALOGUE
-# ============================================================
+def consumption_records(db, user, p: Params, lk: Lookups) -> dict:
+    from app.models.master_data import Menu
+
+    names = _people(db, user.campus_id)
+    issues = {i.id: i for i in db.query(KitchenIssue).filter(
+        KitchenIssue.campus_id == user.campus_id, KitchenIssue.status == "CONFIRMED",
+        KitchenIssue.issue_date >= p.date_from, KitchenIssue.issue_date <= p.date_to)}
+    foods = dict(db.query(Menu.id, Menu.name).filter(Menu.campus_id == user.campus_id))
+    rows = []
+    for line in db.query(KitchenIssueItem).filter(KitchenIssueItem.issue_id.in_(list(issues) or [0])):
+        if p.item_id and line.item_id != p.item_id:
+            continue
+        if p.category_id and (lk.items.get(line.item_id) is None or lk.items[line.item_id].category_id != p.category_id):
+            continue
+        i = issues[line.issue_id]
+        meal = i.consumption_type or (lk.sessions.get(i.meal_session_id) or "").upper() or None
+        rows.append({"issue_date": day_text(i.issue_date), "number": i.issue_number,
+                     "meal": MEAL_NAMES.get(meal, (meal or "").title() or None), "food": foods.get(i.menu_id),
+                     "item": lk.item(line.item_id), "quantity": q(line.standard_quantity),
+                     "unit": lk.units.get(line.standard_unit_id), "recorded_by": names.get(i.created_by),
+                     "_link": "/dashboard/consumption"})
+    rows.sort(key=lambda r: (r["issue_date"], r["number"]), reverse=True)
+    return {"columns": [col("issue_date", "Date", "date"), col("number", "Record"), col("meal", "Meal / time"),
+                        col("food", "Food"), col("item", "Ingredient"), col("quantity", "Quantity", "qty", "unit"),
+                        col("recorded_by", "Recorded by")],
+            "rows": rows,
+            "totals": [{"label": "Records", "value": str(len({r['number'] for r in rows})), "kind": "number"},
+                       {"label": "Ingredient lines", "value": str(len(rows)), "kind": "number"}],
+            "notes": ["Edited or deleted consumption records are excluded; they stay in Stock Movements as reversals."]}
+
+
+def headcount_daily(db, user, p: Params, lk: Lookups) -> dict:
+    per = defaultdict(lambda: defaultdict(int))
+    for day, meal, count in (db.query(DailyMealRecord.meal_date, DailyMealRecord.meal_type, func.sum(DailyMealRecord.headcount))
+                             .filter(DailyMealRecord.campus_id == user.campus_id, DailyMealRecord.meal_date >= p.date_from,
+                                     DailyMealRecord.meal_date <= p.date_to)
+                             .group_by(DailyMealRecord.meal_date, DailyMealRecord.meal_type)):
+        per[day][meal] += int(count or 0)
+    meals = ("BREAKFAST", "LUNCH", "SNACK", "DINNER")
+    rows = [{"day": day_text(d), **{m.lower(): per[d].get(m, 0) for m in meals},
+             "total": sum(per[d].values()), "_link": "/dashboard/headcount"} for d in sorted(per, reverse=True)]
+    totals = {m: sum(r[m.lower()] for r in rows) for m in meals}
+    days = len(rows) or 1
+    return {"columns": [col("day", "Date", "date"), col("breakfast", "Breakfast", "number"), col("lunch", "Lunch", "number"),
+                        col("snack", "Evening snack", "number"), col("dinner", "Dinner", "number"),
+                        col("total", "Total", "number")],
+            "rows": rows,
+            "totals": [{"label": "People served", "value": str(sum(totals.values())), "kind": "number"},
+                       {"label": "Days recorded", "value": str(len(rows)), "kind": "number"},
+                       {"label": "Average per day", "value": str(round(sum(totals.values()) / days)), "kind": "number"}],
+            "notes": ["Headcounts come from Meal Records."]}
+
+
+def supplier_payments(db, user, p: Params, lk: Lookups) -> dict:
+    names = _people(db, user.campus_id)
+    query = (db.query(SupplierPayment, Purchase).join(Purchase, Purchase.id == SupplierPayment.purchase_id)
+             .filter(SupplierPayment.campus_id == user.campus_id, SupplierPayment.payment_date >= p.date_from,
+                     SupplierPayment.payment_date <= p.date_to))
+    if p.supplier_id:
+        query = query.filter(Purchase.supplier_id == p.supplier_id)
+    rows = [{"payment_date": day_text(pay.payment_date), "supplier": lk.suppliers.get(bill.supplier_id),
+             "bill": bill.invoice_number, "method": (pay.payment_method or "").replace("_", " ").title(),
+             "reference": pay.reference_number, "amount": pa.money_text(pay.amount),
+             "recorded_by": names.get(pay.created_by), "_link": f"/dashboard/purchases?bill={bill.id}"}
+            for pay, bill in query.order_by(SupplierPayment.payment_date.desc(), SupplierPayment.id.desc())]
+    return {"columns": [col("payment_date", "Date", "date"), col("supplier", "Supplier"), col("bill", "Bill"),
+                        col("method", "Method"), col("reference", "Reference"), col("amount", "Amount", "money"),
+                        col("recorded_by", "Recorded by")],
+            "rows": rows,
+            "totals": [{"label": "Payments", "value": str(len(rows)), "kind": "number"},
+                       {"label": "Paid", "value": pa.money_text(sum((Decimal(r["amount"]) for r in rows), ZERO)),
+                        "kind": "money"}]}
+
+
+def task_report(db, user, p: Params, lk: Lookups) -> dict:
+    from app.models.tasks import StaffTask
+
+    names = _people(db, user.campus_id)
+    start, end = start_of_campus_day(p.date_from), start_of_campus_day(p.date_to + timedelta(days=1))
+    query = db.query(StaffTask).filter(StaffTask.campus_id == user.campus_id, StaffTask.created_at >= start,
+                                       StaffTask.created_at < end)
+    if not manager_only(db, user):
+        query = query.filter(StaffTask.assigned_to == user.id)
+    today = campus_today()
+    rows = []
+    for t in query.order_by(StaffTask.created_at.desc()):
+        overdue = bool(t.due_date and t.due_date < today and t.status in ("OPEN", "IN_PROGRESS"))
+        rows.append({"created": local_time(t.created_at), "title": t.title, "assigned_to": names.get(t.assigned_to),
+                     "priority": (t.priority or "").title(), "status": "Overdue" if overdue else {"DONE": "Completed"}.get(t.status, t.status.replace("_", " ").title()),
+                     "due_date": day_text(t.due_date) if t.due_date else None,
+                     "completed": local_time(t.completed_at) if t.completed_at else None, "_link": "/dashboard/tasks"})
+    count = lambda label: str(sum(1 for r in rows if r["status"] == label))  # noqa: E731
+    return {"columns": [col("created", "Created"), col("title", "Task"), col("assigned_to", "Assigned to"),
+                        col("priority", "Priority"), col("status", "Status"), col("due_date", "Due", "date"),
+                        col("completed", "Completed")],
+            "rows": rows,
+            "totals": [{"label": "Tasks", "value": str(len(rows)), "kind": "number"},
+                       {"label": "Completed", "value": count("Completed"), "kind": "number"},
+                       {"label": "Overdue", "value": count("Overdue"), "kind": "number"}]}
+
+
+def alert_report(db, user, p: Params, lk: Lookups) -> dict:
+    from app.models.kitchen_ops import Alert, AlertRule
+
+    rules = dict(db.query(AlertRule.id, AlertRule.name).filter(AlertRule.campus_id == user.campus_id))
+    start, end = start_of_campus_day(p.date_from), start_of_campus_day(p.date_to + timedelta(days=1))
+    rows = [{"triggered": local_time(a.triggered_at), "rule": rules.get(a.rule_id), "title": a.title,
+             "severity": a.severity.title(), "status": {"OPEN": "New"}.get(a.status, a.status.title()),
+             "resolved": local_time(a.resolved_at) if a.resolved_at else None, "_link": f"/dashboard/alerts/{a.id}"}
+            for a in db.query(Alert).filter(Alert.campus_id == user.campus_id, Alert.triggered_at >= start,
+                                            Alert.triggered_at < end).order_by(Alert.triggered_at.desc())]
+    sev = defaultdict(int)
+    for r in rows:
+        sev[r["severity"]] += 1
+    return {"columns": [col("triggered", "Triggered"), col("rule", "Rule"), col("title", "Alert"),
+                        col("severity", "Severity"), col("status", "Status"), col("resolved", "Resolved")],
+            "rows": rows,
+            "totals": [{"label": "Alerts", "value": str(len(rows)), "kind": "number"},
+                       {"label": "Still open", "value": str(sum(1 for r in rows if r["status"] in ("New", "Acknowledged"))),
+                        "kind": "number"},
+                       *[{"label": k, "value": str(sev[k]), "kind": "number"} for k in ("Critical", "High") if sev[k]]]}
+
+
+def hygiene_report(db, user, p: Params, lk: Lookups) -> dict:
+    from app.models.kitchen_ops import HygieneInspection, KitchenStaff
+
+    staff = dict(db.query(KitchenStaff.id, KitchenStaff.full_name).filter(KitchenStaff.campus_id == user.campus_id))
+    names = _people(db, user.campus_id)
+    rows = [{"inspection_date": day_text(h.inspection_date), "staff": staff.get(h.staff_id),
+             "result": "Passed" if h.result == "PASS" else "Failed", "score": h.score,
+             "inspected_by": names.get(h.inspected_by), "notes": h.notes, "_link": "/dashboard/kitchen-staff"}
+            for h in db.query(HygieneInspection).filter(
+                HygieneInspection.campus_id == user.campus_id, HygieneInspection.inspection_date >= p.date_from,
+                HygieneInspection.inspection_date <= p.date_to).order_by(HygieneInspection.inspection_date.desc())]
+    passed = sum(1 for r in rows if r["result"] == "Passed")
+    return {"columns": [col("inspection_date", "Date", "date"), col("staff", "Staff member"), col("result", "Result"),
+                        col("score", "Score", "number"), col("inspected_by", "Inspected by"), col("notes", "Notes")],
+            "rows": rows,
+            "totals": [{"label": "Inspections", "value": str(len(rows)), "kind": "number"},
+                       {"label": "Passed", "value": str(passed), "kind": "number"},
+                       {"label": "Compliance", "value": f"{round(passed / len(rows) * 100, 1)}%" if rows else "—",
+                        "kind": "text"}]}
+
 
 REPORTS: dict[str, Report] = {r.key: r for r in (
     Report("purchase_transactions", "Purchase transactions", "Every bill line in the period, with quantities in the "
            "bill unit and the item's standard unit.", ("period", "supplier", "category", "item"),
-           has("purchase_bill.read"), purchase_transactions, "Purchasing"),
+           has("purchase_bill.read"), purchase_transactions, "Purchases"),
     Report("category_expenses", "Category-wise expenses", "Expenditure per category, with bill-level discounts and "
-           "charges shown separately.", ("period", "supplier"), has("purchase_bill.read"), category_expenses, "Purchasing"),
+           "charges shown separately.", ("period", "supplier"), has("purchase_bill.read"), category_expenses, "Purchases"),
     Report("item_purchases", "Item purchase report", "Transactions, purchase days, total quantity and expenditure per "
            "item (for example the monthly chicken report, AT03).", ("period", "supplier", "category", "item"),
-           has("purchase_bill.read"), item_purchases, "Purchasing"),
+           has("purchase_bill.read"), item_purchases, "Purchases"),
     Report("price_comparison", "Purchase quantity and price comparison", "Two periods side by side: weighted average "
            "prices, quantities and the price and quantity effects.", ("period", "compare", "supplier", "category", "item"),
-           has("purchase_bill.read"), price_comparison, "Purchasing"),
+           has("purchase_bill.read"), price_comparison, "Purchases"),
     Report("supplier_balances", "Supplier balances", "Billed and paid in the period and to date, and what is "
-           "outstanding at the end date.", ("period", "supplier"), has("purchase_bill.read"), supplier_balances, "Purchasing"),
+           "outstanding at the end date.", ("period", "supplier"), has("purchase_bill.read"), supplier_balances, "Bills & payments"),
     Report("stock_movements", "Stock movements", "Every stock movement that took effect in the period.",
-           ("period", "category", "item"), has("inventory.read"), stock_movements, "Stock"),
+           ("period", "category", "item"), has("inventory.read"), stock_movements, "Inventory"),
     Report("low_stock", "Low-stock items", "Items whose current balance is below their minimum stock.",
-           ("category",), has("inventory.read"), low_stock, "Stock", period_required=False),
+           ("category",), has("inventory.read"), low_stock, "Inventory", period_required=False),
     Report("ingredient_usage", "Daily ingredient usage", "Net ingredient usage per day, meal session and item.",
-           ("period", "meal_session", "category", "item"), has("consumption.read"), ingredient_usage, "Stock"),
+           ("period", "meal_session", "category", "item"), has("consumption.read"), ingredient_usage, "Consumption"),
     Report("stock_differences", "Physical stock differences", "Counted against system balances, with the adjustment "
-           "status of each line.", ("period", "item"), has("stock_count.read"), stock_differences, "Stock"),
+           "status of each line.", ("period", "item"), has("stock_count.read"), stock_differences, "Inventory"),
+    Report("daily_meals", "Meal records", "Each recorded meal: date, session, menu item and headcount.",
+           ("period",), has("meal.read"), daily_meals, "Headcount"),
     Report("meal_distribution", "Food preparation and distribution", "Dishes prepared, carried in or received, and "
            "what was distributed and remained, with headcounts.", ("period", "meal_session"), has("meal.read"),
-           meal_distribution, "Meals"),
+           meal_distribution, "Headcount"),
     Report("leftovers", "Leftovers", "Leftover quantities by classification.", ("period", "meal_session"),
-           has("meal.read"), leftovers, "Meals"),
-    Report("planned_vs_actual", "Planned versus actual", "Approved plan quantities against actual net usage.",
-           ("period", "meal_session", "item"), planner, planned_vs_actual, "Meals"),
+           has("meal.read"), leftovers, "Headcount"),
+    Report("consumption_records", "Consumption records", "Every consumption record with its meal or time, the food "
+           "it was for and each ingredient used.", ("period", "category", "item"), has("consumption.read"),
+           consumption_records, "Consumption"),
+    Report("waste_entries", "Food waste", "Every waste entry with its reason and estimated cost.",
+           ("period", "category", "item"), has("waste_tracking.read"), waste_entries, "Food waste"),
+    Report("headcount_daily", "Daily headcount", "People served each day, by meal.", ("period",), has("meal.read"),
+           headcount_daily, "Headcount"),
+    Report("supplier_payments", "Supplier payments", "Every payment made to suppliers, with the bill it settles.",
+           ("period", "supplier"), has("purchase_bill.read"), supplier_payments, "Bills & payments"),
+    Report("tasks", "Tasks", "Tasks created in the period with their status; Staff see their own tasks.",
+           ("period",), has("task.read"), task_report, "Tasks"),
+    Report("alerts", "Alerts", "Alerts raised in the period, their severity and whether they were resolved.",
+           ("period",), has("alert.read"), alert_report, "Alerts & hygiene"),
+    Report("hygiene", "Hygiene inspections", "Inspection results and scores for kitchen staff.", ("period",),
+           manager_only, hygiene_report, "Alerts & hygiene"),
 )}
 
 # Reports that have their own screens (kept, listed in the catalogue).
 LINKED = (
-    {"key": "purchases_vs_payments", "title": "Purchases vs payments", "group": "Purchasing",
+    {"key": "purchases_vs_payments", "title": "Purchases vs payments", "group": "Bills & payments",
      "description": "Purchase expenditure and supplier payments for a period, reported separately.",
      "href": "/dashboard/purchase-payment-report", "code": "purchase_bill.read"},
-    {"key": "outsourced_food", "title": "Outsourced food", "group": "Meals",
+    {"key": "outsourced_food", "title": "Outsourced food", "group": "Headcount",
      "description": "Ordered, received, rejected and accepted outsourced food, distribution and leftovers.",
      "href": "/dashboard/outsourced-food/report", "code": "outsourced_food.read"},
-    {"key": "spending_analysis", "title": "Spending analysis", "group": "Purchasing",
+    {"key": "spending_analysis", "title": "Spending analysis", "group": "Purchases",
      "description": "Dashboard comparisons: expenditure, categories, price increases, drill-down to bills.",
      "href": "/dashboard/analytics", "code": "purchase_bill.read"},
 )

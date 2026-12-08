@@ -14,6 +14,15 @@ from app.models.authorization import Module, Permission
 from app.core.config import settings
 from app.core.security import create_access_token, hash_password
 
+# System-generated tasks (M8) run only in the tests that switch them on
+# (tests/test_operations.py); elsewhere they would add tasks, notifications
+# and audit rows the older tests do not expect.
+settings.SYSTEM_TASKS_ENABLED = False
+# The API's background automation tick (M10) never runs in tests: it would
+# use the application database. Tests call the engine directly.
+settings.AUTOMATION_TICK_SECONDS = 0
+settings.CELERY_BROKER_URL = None
+
 
 # Never use the application database for automated tests.
 TEST_DATABASE_NAME = "kitchen_copilot_test_db"
@@ -70,6 +79,10 @@ MODULES = [
     ("Reports", "report"),
     ("Tasks", "task"),
     ("Kitchen Copilot", "copilot"),
+    # Migration f6b2d8e4a1c9 (M6).
+    ("Alerts", "alert"),
+    ("Alert Rules", "alert_rule"),
+    ("Notifications", "notification"),
 ]
 
 PERMISSIONS = {
@@ -86,6 +99,9 @@ PERMISSIONS = {
     "report": ["READ"],
     "task": ["READ", "UPDATE"],
     "copilot": ["READ"],
+    "alert": ["READ", "ACKNOWLEDGE", "RESOLVE"],
+    "alert_rule": ["READ", "CREATE", "UPDATE", "DELETE"],
+    "notification": ["READ", "UPDATE"],
 }
 
 

@@ -1,5 +1,5 @@
-import { redirect } from "next/navigation";
+import ConsumptionPage from "@/components/simple/ConsumptionPage";
 
-export default function ConsumptionIndex() {
-  redirect("/dashboard/consumption/single");
+export default function ConsumptionIndexPage() {
+  return <ConsumptionPage />;
 }

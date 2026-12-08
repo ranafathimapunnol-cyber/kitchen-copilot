@@ -1,5 +1,6 @@
 /**
- * Meal planning (Stage 6, PLAN01–PLAN08): API shapes, labels and who may do
+ * Portion standards and item classification (Stage 6; meal plans were
+ * removed on 4 Dec 2026): API shapes, labels and who may do
  * what (docs/STAGE-6-PLANNING-PLAN.md). The API re-checks every rule.
  *
  * - Planning is ADMIN and KITCHEN_MANAGER work (6-3, 6-4): the planning
@@ -43,15 +44,6 @@ export const SOURCE_LABELS: Record<string, string> = {
   SUGGESTED: "Suggested from past meals",
 };
 
-export type PlanStatus = "DRAFT" | "APPROVED" | "CANCELLED";
-export const PLAN_STATUSES: PlanStatus[] = ["DRAFT", "APPROVED", "CANCELLED"];
-export const PLAN_STATUS_LABELS: Record<PlanStatus, string> = { DRAFT: "Draft", APPROVED: "Approved", CANCELLED: "Cancelled" };
-export const PLAN_STATUS_TONES: Record<PlanStatus, "warning" | "success" | "neutral"> = {
-  DRAFT: "warning",
-  APPROVED: "success",
-  CANCELLED: "neutral",
-};
-
 export type UnitChoice = { id: number; symbol: string; dimension: string; factor_to_base: string };
 
 export type HistoryEntry = { id: number; action: string; user_name: string | null; created_at: string; details: Record<string, unknown> };
@@ -62,13 +54,6 @@ export const STANDARD_HISTORY_LABELS: Record<string, string> = {
   APPROVE: "Approved",
   CANCEL: "Cancelled",
 };
-export const PLAN_HISTORY_LABELS: Record<string, string> = {
-  CREATE: "Plan created",
-  UPDATE: "Plan changed",
-  APPROVE: "Approved",
-  CANCEL: "Cancelled",
-};
-
 export type StandardRow = {
   id: number;
   menu_id: number;
@@ -145,144 +130,6 @@ export type Suggestion = {
   suggested_quantity_per_person: string | null;
 };
 
-export type PlanStandardRef = { id: number; version_no: number | null; quantity_per_person: string; unit_id: number; unit_symbol: string | null; effective_from: string | null };
-
-export type PlanLine = {
-  id: number;
-  item_id: number;
-  item_name: string;
-  item_kind: ItemKind | null;
-  base_unit_id: number;
-  base_unit_symbol: string | null;
-  standard: PlanStandardRef | null;
-  override: { quantity_per_person: string; unit_id: number; unit_symbol: string | null; reason: string } | null;
-  quantity_per_person: string | null;
-  unit_id: number | null;
-  unit_symbol: string | null;
-  per_person_in_base_unit: string | null;
-  required_quantity: string | null;
-  required_display: { quantity: string; unit_symbol: string }[];
-  rounded_up: boolean;
-  conversion_factor: string | null;
-  required_base_quantity: string | null;
-  available_stock: string;
-  procurement_gap: string | null;
-  unit_choices: UnitChoice[];
-  problems: string[];
-};
-
-export type RecordRef = { id: number; status: string; meal_date: string; expected_total: number; actual_total: number | null };
-export type PlanRef = { id: number; plan_number: string; status: PlanStatus; expected_headcount: number };
-
-export type PlanDetail = {
-  id: number;
-  plan_number: string;
-  plan_date: string;
-  meal_session_id: number;
-  meal_session_name: string | null;
-  menu_id: number;
-  menu_name: string | null;
-  expected_headcount: number;
-  status: PlanStatus;
-  notes: string | null;
-  calculation: "LIVE" | "SNAPSHOT";
-  editable: boolean;
-  created_by_name: string | null;
-  created_at: string;
-  updated_at: string | null;
-  approved_by_name: string | null;
-  approved_at: string | null;
-  cancelled_by_name: string | null;
-  cancelled_at: string | null;
-  cancellation_reason: string | null;
-  today: string;
-  availability_note: string;
-  lines: PlanLine[];
-  approval_problems: string[];
-  meal_record: RecordRef | null;
-  session_warnings: string[];
-  history: HistoryEntry[];
-};
-
-export type PlanSummary = {
-  id: number;
-  plan_number: string;
-  plan_date: string;
-  meal_session_name: string | null;
-  menu_name: string | null;
-  expected_headcount: number;
-  status: PlanStatus;
-  line_count: number;
-  created_by_name: string | null;
-  approved_by_name: string | null;
-  approved_at: string | null;
-  meal_record_id: number | null;
-};
-
-export type PlanListResponse = Page<PlanSummary> & { status_counts: Record<PlanStatus, number> };
-
-export type PlanOptions = {
-  today: string;
-  meal_sessions: { id: number; name: string; notes: string[] }[];
-  menus: { id: number; name: string; meal_session_id: number }[];
-  availability_note: string;
-};
-
-export type PrefillItem = {
-  item_id: number;
-  item_name: string;
-  item_kind: ItemKind;
-  base_unit_id: number;
-  base_unit_symbol: string;
-  base_unit_dimension: string;
-  standard: { id: number; version_no: number; quantity_per_person: string; unit_id: number; unit_symbol: string;
-    unit_dimension: string; effective_from: string; factor_to_base: string };
-  display: { unit_symbol: string; factor: string } | null;
-  unit_choices: UnitChoice[];
-  available_stock: string;
-};
-
-export type Prefill = {
-  plan_date: string;
-  today: string;
-  meal_record: RecordRef | null;
-  existing_plan: PlanRef | null;
-  session_warnings: string[];
-  items: PrefillItem[];
-  unavailable_items: { item_id: number; item_name: string; reason: string }[];
-  availability_note: string;
-};
-
-export type ComparisonItem = {
-  item_id: number;
-  item_name: string | null;
-  unit_symbol: string | null;
-  planned: boolean;
-  planned_quantity: string | null;
-  actual_net_quantity: string | null;
-  difference: string | null;
-  planned_per_person: string | null;
-  actual_per_person: string | null;
-};
-
-export type Comparison = {
-  plan: PlanRef & { plan_date: string; calculation: "LIVE" | "SNAPSHOT" };
-  meal_record: RecordRef | null;
-  record_note: string | null;
-  headcounts: { plan_expected: number; record_expected: number; record_actual: number | null } | null;
-  usage_source?: "CLOSING" | "LIVE";
-  items: ComparisonItem[];
-  dishes: { dish_name: string; unit_symbol: string | null; kind: "PREPARED" | "CARRIED" | "RECEIVED"; prepared_quantity: string;
-    carried_quantity: string; received_quantity?: string; distributed_quantity: string | null; remaining_quantity: string | null;
-    leftovers: Record<string, string | null> }[];
-  notes: string[];
-  session_warnings?: string[];
-};
-
-/** The meal record page's planning panel (ADMIN and KITCHEN_MANAGER only). */
-export type PlanningPanel = { plan: PlanRef | null; session_warnings: string[]; comparison: Comparison | null };
-
-/** Planning screens, standards and plans: ADMIN and KITCHEN_MANAGER only. */
 export const canPlan = (role: string) => ["ADMIN", "KITCHEN_MANAGER"].includes(role.toUpperCase());
 /** Approving standards and plans, cancelling approved plans, classifying items. */
 export const canApprovePlanning = canPlan;

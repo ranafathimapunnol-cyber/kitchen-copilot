@@ -15,7 +15,6 @@ from app.api.dependencies import (
 )
 from app.db.session import get_db
 from app.models.audit_log import AuditLog
-from app.models.authorization import Permission, StaffAccessAssignment
 from app.models.master_data import (
     Category,
     Item,
@@ -141,35 +140,12 @@ def has_module_permission(
     module_code: str,
     action: str,
 ) -> bool:
+    """The same rule as require_permission (3 Dec 2026): STAFF grants that
+    STAFF_EXCLUDED_PERMISSIONS lists (purchase orders, alert-rule and menu
+    writes) never count here either."""
+    from app.api.dependencies import user_has_permission
 
-    permission_code = f"{module_code}.{action}"
-
-    if user.role == UserRole.ADMIN:
-        return True
-
-    if user.role == UserRole.KITCHEN_MANAGER:
-        from app.api.dependencies import KITCHEN_MANAGER_PERMISSIONS
-
-        return permission_code in KITCHEN_MANAGER_PERMISSIONS
-
-    if user.role == UserRole.STAFF:
-        assignment = (
-            db.query(StaffAccessAssignment)
-            .join(
-                Permission,
-                StaffAccessAssignment.permission_id == Permission.id,
-            )
-            .filter(
-                StaffAccessAssignment.staff_user_id == user.id,
-                StaffAccessAssignment.is_active.is_(True),
-                Permission.permission_code == permission_code,
-            )
-            .first()
-        )
-
-        return assignment is not None
-
-    return False
+    return user_has_permission(db, user, f"{module_code}.{action}")
 
 
 # ============================================================

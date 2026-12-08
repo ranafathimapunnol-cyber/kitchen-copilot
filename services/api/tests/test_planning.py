@@ -109,14 +109,6 @@ def approved(client, item, qty, unit, menu, effective=None):
     return ok(client.post(f"{STANDARDS}/{draft['id']}/approve"))
 
 
-def new_plan(client, a, lines, headcount=450, day=None, session=None, menu=None, notes=None):
-    return client.post(PLANS, json={
-        "plan_date": day or today(), "meal_session_id": (session or a.lunch).id, "menu_id": (menu or a.biryani).id,
-        "expected_headcount": headcount, "notes": notes,
-        "lines": [line if isinstance(line, dict) else {"item_id": line.id} for line in lines],
-    })
-
-
 def line_of(plan, item):
     return next(l for l in plan["lines"] if l["item_id"] == item.id)
 
@@ -164,13 +156,15 @@ def test_item_kind_cannot_be_set_through_staff_inventory_grants_or_the_item_form
     refused = client.put(f"/api/items/{a.dal.id}/kind", json={"item_kind": "RAW"})
     assert refused.status_code == 403
     item_body = {"name": "Toor Dal", "category_id": a.category.id, "standard_unit_id": a.kg.id, "minimum_stock": "0"}
+    # 4 Dec 2026: older inventory.create/update grants are not effective for
+    # STAFF, so the item forms refuse them before any field is read.
     via_form = client.put(f"/api/master/items/{a.dal.id}", json={**item_body, "item_kind": "RAW"})
-    assert via_form.status_code == 422 and "classification action" in via_form.text
+    assert via_form.status_code == 403
     created = client.post("/api/master/items", json={**item_body, "name": "Moong Dal", "item_kind": "PREPARED"})
-    assert created.status_code == 422
-    # Existing item edits through older grants still work, without the kind.
+    assert created.status_code == 403
+    # 4 Dec 2026: older inventory.update grants no longer edit items at all.
     edited = client.put(f"/api/master/items/{a.dal.id}", json={**item_body, "minimum_stock": "5"})
-    assert edited.status_code == 200, edited.text
+    assert edited.status_code == 403, edited.text
     db.expire_all()
     assert db.get(Item, a.dal.id).item_kind is None
     act_as(client, a.admin)
@@ -310,217 +304,15 @@ def test_s6_4_copying_menu_main_items_creates_drafts_only(client, db, plan_world
     again = ok(client.post(f"{STANDARDS}/copy-from-menu", json={"menu_id": a.biryani.id, "effective_from": today()}))
     assert again["created"] == [] and all("draft copy already exists" in s["reason"] for s in again["skipped"][:2])
     assert sorted((m.id, m.item_id, str(m.quantity_per_person), m.unit_id) for m in db.query(MenuMainItem)) == before
-    # A plan cannot use a draft standard.
-    prefill = client.get(f"{PLANS}/prefill", params={"plan_date": today(), "meal_session_id": a.lunch.id,
-                                                       "menu_id": a.biryani.id}).json()
-    assert prefill["items"] == [] and {u["reason"] for u in prefill["unavailable_items"]} == {
-        "Only a draft standard exists (needs approval)."}
-    refused = new_plan(client, a, [a.item])
-    assert refused.status_code == 422 and "no approved standard" in refused.json()["detail"]
     # Each copy is approved on its own.
     ok(client.post(f"{STANDARDS}/{rows[0].id}/approve"))
     assert db.query(PortionStandard).filter_by(status="APPROVED").count() == 1
 
 
 # ============================================================
-# PLANS: AT05, PLAN01, PLAN04, PLAN05, PLAN06, PLAN07
+# Meal plans (PLAN01, PLAN04–PLAN08) were removed on 4 Dec 2026; their tests
+# went with them. Portion standards and item classification stay.
 # ============================================================
-
-def test_at05_biryani_for_450_people_and_recalculation_without_stock_movement(client, db, plan_world):
-    a = plan_world.a
-    act_as(client, a.manager)
-    biryani_standards(client, a)
-    before = fingerprint(db)
-
-    plan = ok(new_plan(client, a, [a.item, a.chicken], headcount=450), 201)
-
-    rice, chicken = line_of(plan, a.item), line_of(plan, a.chicken)
-    assert (rice["required_quantity"], rice["unit_symbol"], rice["required_display"][0]["quantity"],
-            rice["required_display"][0]["unit_symbol"]) == ("67500.000", "g", "67.500", "kg")
-    assert (rice["required_base_quantity"], chicken["required_base_quantity"]) == ("67.500", "90.000")
-    assert plan["calculation"] == "LIVE" and plan["status"] == "DRAFT" and plan["plan_number"] == "MP-00001"
-    changed = ok(client.put(f"{PLANS}/{plan['id']}", json={
-        "expected_headcount": 500, "lines": [{"item_id": a.item.id}, {"item_id": a.chicken.id}]}))
-    assert (line_of(changed, a.item)["required_base_quantity"], line_of(changed, a.chicken)["required_base_quantity"]) == (
-        "75.000", "100.000")
-    ok(client.post(f"{PLANS}/{plan['id']}/approve"))
-    assert fingerprint(db) == before  # no stock, purchasing or supplier row (PLAN07, S6-5)
-
-
-def test_plan01_only_selected_main_items_and_plan05_gap_is_current_availability(client, plan_world):
-    a = plan_world.a
-    act_as(client, a.manager)
-    biryani_standards(client, a)
-    plan = ok(new_plan(client, a, [a.item], headcount=450), 201)
-    assert [l["item_name"] for l in plan["lines"]] == ["Rice"]  # chicken not compulsory
-    rice = line_of(plan, a.item)
-    assert (rice["available_stock"], rice["procurement_gap"]) == ("20.000", "47.500")
-    assert plan["availability_note"].startswith("Current availability")
-    ok(client.put(f"{PLANS}/{plan['id']}", json={"expected_headcount": 100, "lines": [{"item_id": a.item.id}]}))
-    rice = line_of(client.get(f"{PLANS}/{plan['id']}").json(), a.item)
-    assert (rice["required_base_quantity"], rice["procurement_gap"]) == ("15.000", "0.000")  # max(0, 15 − 20)
-    for body in ({"lines": []}, {"lines": [{"item_id": a.item.id}, {"item_id": a.item.id}]}):
-        assert client.put(f"{PLANS}/{plan['id']}", json={"expected_headcount": 10, **body}).status_code == 422
-    assert client.put(f"{PLANS}/{plan['id']}", json={"expected_headcount": 0, "lines": [{"item_id": a.item.id}]}).status_code == 422
-
-
-def test_plan04_count_items_round_up_and_plan06_one_day_override_with_reason(client, db, plan_world):
-    a = plan_world.a
-    act_as(client, a.manager)
-    approved(client, a.egg, "0.5", a.pc, a.biryani)
-    approved(client, a.item, "150", a.g, a.biryani)
-    plan = ok(new_plan(client, a, [a.egg, {"item_id": a.item.id, "override_quantity_per_person": "0.2",
-                                           "override_unit_id": a.kg.id, "override_reason": "Exam week, larger portions"}],
-                       headcount=451), 201)
-    egg, rice = line_of(plan, a.egg), line_of(plan, a.item)
-    assert (egg["required_quantity"], egg["rounded_up"], egg["unit_symbol"]) == ("226.000", True, "pc")
-    assert (rice["quantity_per_person"], rice["unit_symbol"], rice["required_base_quantity"]) == ("0.200", "kg", "90.200")
-    assert rice["standard"]["quantity_per_person"] == "150.000" and rice["override"]["reason"] == "Exam week, larger portions"
-    # The override applies to this plan only; the standard is unchanged.
-    other = ok(new_plan(client, a, [a.item], headcount=451, day=today(1)), 201)
-    assert line_of(other, a.item)["required_base_quantity"] == "67.650"
-    for bad in ({"override_quantity_per_person": "0.2", "override_unit_id": a.kg.id},
-                {"override_quantity_per_person": "0.2", "override_unit_id": a.kg.id, "override_reason": "  "},
-                {"override_quantity_per_person": "0.3", "override_unit_id": a.lb.id, "override_reason": "Pounds"},
-                {"override_quantity_per_person": "2", "override_unit_id": a.pc.id, "override_reason": "Pieces"}):
-        response = client.put(f"{PLANS}/{plan['id']}", json={"expected_headcount": 451,
-                                                            "lines": [{"item_id": a.item.id, **bad}]})
-        assert response.status_code == 422, bad
-    approved_plan = ok(client.post(f"{PLANS}/{plan['id']}/approve"))
-    snap = db.query(MealPlanLine).filter_by(plan_id=plan["id"], item_id=a.item.id).one()
-    assert (snap.override_reason, str(snap.quantity_per_person), str(snap.standard_quantity_per_person)) == (
-        "Exam week, larger portions", "0.200", "150.000")
-    assert approved_plan["calculation"] == "SNAPSHOT"
-
-
-def test_plan_dates_sessions_and_one_live_plan_per_slot(client, db, plan_world):
-    a = plan_world.a
-    act_as(client, a.manager)
-    approved(client, a.item, "150", a.g, a.biryani)
-    past = new_plan(client, a, [a.item], day=today(-1))
-    assert past.status_code == 422 and "today or a later date" in past.json()["detail"]
-    wrong_menu = new_plan(client, a, [a.item], session=a.dinner)
-    assert wrong_menu.status_code == 422 and "another meal session" in wrong_menu.json()["detail"]
-    assert new_plan(client, a, [a.item], session=a.old_session).status_code == 422
-    first = ok(new_plan(client, a, [a.item]), 201)
-    again = new_plan(client, a, [a.item])
-    assert again.status_code == 409 and first["plan_number"] in again.json()["detail"]
-    future = ok(new_plan(client, a, [a.item], day=today(30)), 201)
-    assert future["plan_number"] == "MP-00002"
-    # A draft dated in the past can only be cancelled (choice 6).
-    db.query(MealPlan).filter_by(id=future["id"]).update({"plan_date": campus_today() - timedelta(days=2)})
-    db.commit()
-    stale = client.get(f"{PLANS}/{future['id']}").json()
-    assert not stale["editable"] and any("past-dated draft" in p for p in stale["approval_problems"])
-    assert client.put(f"{PLANS}/{future['id']}", json={"expected_headcount": 5, "lines": [{"item_id": a.item.id}]}).status_code == 409
-    assert client.post(f"{PLANS}/{future['id']}/approve").status_code == 409
-    assert ok(client.post(f"{PLANS}/{future['id']}/cancel", json={"reason": "Too late"}))["status"] == "CANCELLED"
-
-
-# ============================================================
-# AT06, S6-2: APPROVED PLANS ARE FROZEN
-# ============================================================
-
-def test_at06_new_plans_use_the_new_standard_and_approved_plans_keep_theirs(client, db, plan_world):
-    a = plan_world.a
-    act_as(client, a.manager)
-    approved(client, a.item, "150", a.g, a.biryani)
-    old = ok(client.post(f"{PLANS}/{ok(new_plan(client, a, [a.item]), 201)['id']}/approve"))
-    draft_tomorrow = ok(new_plan(client, a, [a.item], day=today(1)), 201)
-    assert line_of(draft_tomorrow, a.item)["required_base_quantity"] == "67.500"
-
-    newer = approved(client, a.item, "180", a.g, a.biryani)  # same date, higher version
-
-    kept = client.get(f"{PLANS}/{old['id']}").json()
-    assert (line_of(kept, a.item)["quantity_per_person"], line_of(kept, a.item)["required_base_quantity"],
-            line_of(kept, a.item)["standard"]["version_no"]) == ("150.000", "67.500", 1)
-    follows = client.get(f"{PLANS}/{draft_tomorrow['id']}").json()  # a draft recalculates (6-6)
-    assert (line_of(follows, a.item)["required_base_quantity"], line_of(follows, a.item)["standard"]["version_no"]) == (
-        "81.000", newer["version_no"])
-    fresh = ok(new_plan(client, a, [a.item], day=today(2)), 201)
-    assert line_of(fresh, a.item)["quantity_per_person"] == "180.000"
-    trail = [(r.entity_type, r.action) for r in db.query(AuditLog).filter(
-        AuditLog.entity_type.in_(["PORTION_STANDARD", "MEAL_PLAN"])).order_by(AuditLog.id)]
-    assert trail[:4] == [("PORTION_STANDARD", "CREATE"), ("PORTION_STANDARD", "APPROVE"),
-                         ("MEAL_PLAN", "CREATE"), ("MEAL_PLAN", "APPROVE")]
-    assert ("PORTION_STANDARD", "APPROVE") in trail[4:]
-    approval = db.query(AuditLog).filter_by(entity_type="MEAL_PLAN", entity_id=old["id"], action="APPROVE").one()
-    assert approval.details["lines"][0]["required_base_quantity"] == "67.500"
-
-
-def test_s6_2_an_approved_plan_is_frozen_and_corrected_by_cancel_and_replace(client, db, plan_world):
-    a = plan_world.a
-    act_as(client, a.manager)
-    biryani_standards(client, a)
-    plan = ok(client.post(f"{PLANS}/{ok(new_plan(client, a, [a.item]), 201)['id']}/approve"))
-    body = {"expected_headcount": 10, "lines": [{"item_id": a.item.id}]}
-    assert client.put(f"{PLANS}/{plan['id']}", json=body).status_code == 409
-    assert client.post(f"{PLANS}/{plan['id']}/approve").status_code == 409
-    assert new_plan(client, a, [a.item]).status_code == 409
-    assert client.post(f"{PLANS}/{plan['id']}/cancel", json={"reason": " "}).status_code == 422
-    cancelled = ok(client.post(f"{PLANS}/{plan['id']}/cancel", json={"reason": "Headcount changed after approval"}))
-    assert (cancelled["status"], cancelled["approved_by_name"], cancelled["calculation"]) == (
-        "CANCELLED", "KITCHEN_MANAGER A", "SNAPSHOT")
-    assert line_of(cancelled, a.item)["required_base_quantity"] == "67.500"  # kept as history
-    assert client.post(f"{PLANS}/{plan['id']}/cancel", json={"reason": "Again"}).status_code == 409
-    replacement = ok(new_plan(client, a, [a.item, a.chicken], headcount=480), 201)
-    assert replacement["plan_number"] == "MP-00002"
-
-
-def test_s6_2_the_database_refuses_changes_to_approved_plans_and_their_lines(client, db, plan_world):
-    a = plan_world.a
-    act_as(client, a.manager)
-    approved(client, a.item, "150", a.g, a.biryani)
-    plan = ok(client.post(f"{PLANS}/{ok(new_plan(client, a, [a.item]), 201)['id']}/approve"))
-    draft = ok(new_plan(client, a, [a.item], day=today(1)), 201)
-    line_id = plan["lines"][0]["id"]
-    for statement, params, match in (
-        ("UPDATE meal_plans SET expected_headcount = 1 WHERE id = :id", {"id": plan["id"]}, "approved plan"),
-        ("UPDATE meal_plans SET status = 'DRAFT', approved_at = NULL, approved_by = NULL WHERE id = :id", {"id": plan["id"]}, "approved plan"),
-        ("DELETE FROM meal_plans WHERE id = :id", {"id": plan["id"]}, "never deleted"),
-        ("UPDATE meal_plan_lines SET required_quantity = 1 WHERE id = :id", {"id": line_id}, "draft"),
-        ("DELETE FROM meal_plan_lines WHERE id = :id", {"id": line_id}, "draft"),
-        ("INSERT INTO meal_plan_lines (campus_id, plan_id, item_id) VALUES (:c, :id, :item)",
-         {"c": a.campus.id, "id": plan["id"], "item": a.chicken.id}, "draft"),
-        ("UPDATE meal_plans SET status = 'APPROVED', approved_at = CURRENT_TIMESTAMP, approved_by = 1 WHERE id = :id",
-         {"id": draft["id"]}, "snapshot"),  # no line snapshot yet
-    ):
-        with pytest.raises(Exception, match=match):
-            db.execute(text(statement), params)
-        db.rollback()
-    db.execute(text("UPDATE meal_plans SET status = 'CANCELLED', cancelled_at = CURRENT_TIMESTAMP, cancelled_by = :u, "
-                    "cancellation_reason = 'direct' WHERE id = :id"), {"id": plan["id"], "u": a.manager.id})
-    db.rollback()  # cancelling is the only change allowed
-
-
-# ============================================================
-# S6-1: AMBIGUOUS MEAL-SESSION MATCHING IS REPORTED, NEVER LINKED
-# ============================================================
-
-def test_s6_1_same_named_sessions_are_reported_and_never_linked(client, db, plan_world):
-    a = plan_world.a
-    act_as(client, a.manager)
-    approved(client, a.item, "50", a.g, a.idli)
-    other = ok(create_meal(client, a, session=a.breakfast_dup), 201)  # "  breakfast "
-
-    prefill = client.get(f"{PLANS}/prefill", params={"plan_date": today(), "meal_session_id": a.breakfast.id,
-                                                       "menu_id": a.idli.id}).json()
-    assert prefill["meal_record"] is None  # never pre-filled from the other session
-    assert any(f"#{other['id']}" in w and "not linked" in w for w in prefill["session_warnings"])
-    plan = ok(new_plan(client, a, [a.item], headcount=200, session=a.breakfast, menu=a.idli), 201)
-    assert plan["meal_record"] is None and any(f"#{other['id']}" in w for w in plan["session_warnings"])
-    record_side = client.get(f"{MEALS}/{other['id']}").json()["planning"]
-    assert record_side["plan"] is None and any(plan["plan_number"] in w for w in record_side["session_warnings"])
-    assert new_plan(client, a, [a.item], session=a.breakfast, menu=a.upma).status_code == 422  # menu of the other
-
-    exact = ok(create_meal(client, a, session=a.breakfast, counts=(180, 10, 2)), 201)
-    linked = client.get(f"{PLANS}/{plan['id']}").json()
-    assert linked["meal_record"]["id"] == exact["id"] and linked["meal_record"]["expected_total"] == 192
-    assert any(f"#{other['id']}" in w for w in linked["session_warnings"])
-    assert client.get(f"{MEALS}/{exact['id']}").json()["planning"]["plan"]["id"] == plan["id"]
-    listed = client.get(PLANS).json()["items"][0]
-    assert listed["meal_record_id"] == exact["id"]
-
 
 # ============================================================
 # PLAN03: SUGGESTIONS FROM CLOSED MEAL RECORDS
@@ -579,42 +371,6 @@ def test_plan03_suggestion_from_selected_closed_records_saved_as_a_draft(client,
 # PLAN08 / MEAL02 CRITERION 4: PLANNED VS ACTUAL
 # ============================================================
 
-def test_plan08_plan_vs_actual_on_the_plan_and_the_meal_record(client, db, plan_world):
-    a = plan_world.a
-    act_as(client, a.manager)
-    biryani_standards(client, a)
-    plan = ok(client.post(f"{PLANS}/{ok(new_plan(client, a, [a.item, a.chicken], headcount=135), 201)['id']}/approve"))
-    issued_and_confirmed(client, a, [(a.item, "6", None)])  # Lunch, today
-    assert client.get(f"{PLANS}/{plan['id']}/comparison").json()["record_note"].startswith("No meal record")
-    record = ok(create_meal(client, a), 201)
-    record = ok(add_dish(client, record, "Veg biryani", "40", a.kg, menu=a.biryani), 201)
-
-    open_view = client.get(f"{PLANS}/{plan['id']}/comparison").json()
-    assert open_view["record_note"] == "The meal record is not closed; figures may change."
-    ok(distribute(client, record, dish_named(record, "Veg biryani"), "37", "3",
-                  [("RETAINED", "2", "Kept cold"), ("WASTED", "1", "Plate waste")]))
-    ok(set_counts(client, record))  # expected 135, actual 123
-    ok(client.post(f"{MEALS}/{record['id']}/close"))
-
-    view = client.get(f"{PLANS}/{plan['id']}/comparison").json()
-    assert view["usage_source"] == "CLOSING" and view["record_note"] is None
-    assert view["headcounts"] == {"plan_expected": 135, "record_expected": 135, "record_actual": 123}
-    rice = next(r for r in view["items"] if r["item_name"] == "Rice")
-    chicken = next(r for r in view["items"] if r["item_name"] == "Chicken")
-    assert (rice["planned_quantity"], rice["actual_net_quantity"], rice["difference"]) == ("20.250", "6.000", "-14.250")
-    assert (rice["planned_per_person"], rice["actual_per_person"]) == ("0.150", "0.04878")
-    assert (chicken["planned_quantity"], chicken["actual_net_quantity"], chicken["difference"]) == ("27.000", None, "-27.000")
-    dish = view["dishes"][0]
-    assert (dish["prepared_quantity"], dish["distributed_quantity"], dish["leftovers"]["RETAINED"],
-            dish["leftovers"]["WASTED"]) == ("40.000", "37.000", "2.000", "1.000")
-    panel = client.get(f"{MEALS}/{record['id']}").json()["planning"]
-    assert panel["plan"]["plan_number"] == plan["plan_number"] and panel["comparison"]["items"] == view["items"]
-    # STAFF who may read meal records do not see planning.
-    grant(db, a.staff, a.admin, "meal.read")
-    act_as(client, a.staff)
-    assert client.get(f"{MEALS}/{record['id']}").json()["planning"] is None
-
-
 # ============================================================
 # PERMISSIONS, CAMPUS ISOLATION, S6-5, HISTORY
 # ============================================================
@@ -633,7 +389,6 @@ def test_planning_is_admin_and_manager_work_whatever_staff_grants_exist(client, 
         new_standard(client, a.chicken, "200", a.g, a.biryani),
         client.post(f"{STANDARDS}/{standard['id']}/approve"),
         client.post(f"{STANDARDS}/copy-from-menu", json={"menu_id": a.biryani.id, "effective_from": today()}),
-        client.get(PLANS), client.get(f"{PLANS}/options"), new_plan(client, a, [a.item]),
         client.put(f"/api/items/{a.dal.id}/kind", json={"item_kind": "RAW"}),
     ]
     assert [c.status_code for c in calls] == [403] * len(calls)
@@ -643,8 +398,8 @@ def test_planning_is_admin_and_manager_work_whatever_staff_grants_exist(client, 
     assert staff_codes.status_code == 422  # not STAFF-assignable (6-3)
     act_as(client, a.manager)
     codes = set(client.get("/api/authorization/me").json()["permissions"])
-    assert {"portion_standard.create", "portion_standard.read", "portion_standard.update",
-            "meal_plan.create", "meal_plan.read", "meal_plan.update"} <= codes
+    assert {"portion_standard.create", "portion_standard.read", "portion_standard.update"} <= codes
+    assert not any(c.startswith("meal_plan.") for c in codes)        # meal plans removed (4 Dec 2026)
 
 
 def test_campus_isolation(client, db, plan_world):
@@ -652,15 +407,10 @@ def test_campus_isolation(client, db, plan_world):
     act_as(client, a.manager)
     approved(client, a.item, "150", a.g, a.biryani)
     standard_id = db.query(PortionStandard.id).scalar()
-    plan = ok(new_plan(client, a, [a.item]), 201)
     act_as(client, b.manager)
     assert client.get(f"{STANDARDS}/{standard_id}").status_code == 404
     assert client.post(f"{STANDARDS}/{standard_id}/approve").status_code == 404
-    assert client.get(f"{PLANS}/{plan['id']}").status_code == 404
-    assert client.post(f"{PLANS}/{plan['id']}/approve").status_code == 404
-    assert client.post(f"{PLANS}/{plan['id']}/cancel", json={"reason": "Not ours"}).status_code == 404
-    assert client.get(f"{PLANS}/{plan['id']}/comparison").status_code == 404
-    assert client.get(PLANS).json()["items"] == [] and client.get(STANDARDS).json()["items"] == []
+    assert client.get(STANDARDS).json()["items"] == []
     assert new_standard(client, b.item, "1", a.kg, b.menu).status_code == 422  # campus A's unit
     assert new_standard(client, a.item, "1", b.kg, b.menu).status_code == 404  # campus A's item
 
@@ -697,3 +447,9 @@ def test_migration_trigger_sql_is_a_frozen_copy_of_the_model_sql():
     spec.loader.exec_module(migration)
     assert [s.strip() for s in migration.GUARDS] == [s.strip() for s in models.PG_STATEMENTS]
     assert migration.SNAPSHOT_COLUMNS == models.SNAPSHOT_COLUMNS
+
+
+def test_meal_plan_api_is_removed(client, plan_world):
+    act_as(client, plan_world.a.manager)
+    for path in ("/api/meal-plans", "/api/meal-plans/options", "/api/meal-plans/prefill"):
+        assert client.get(path).status_code == 404, path

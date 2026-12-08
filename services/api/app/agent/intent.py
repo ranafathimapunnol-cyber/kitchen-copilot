@@ -1,29 +1,29 @@
 """Understanding a request (Stage 12).
 
-Two readers produce the same structured Intent:
-- RuleReader (always available, no network): workflow keywords, dates
+The rule reader below fills a Stage 12 workflow's details (always available,
+no network): workflow keywords, dates
   ("tomorrow", "Friday", "2026-11-30", "30 November", "Nov 30", "30/11",
   "this month", "last month", "November"), headcount ("for 450 people",
   or "for 450" in a planning request), and the campus's own meal session,
   menu, item and category names.
-- GeminiReader (only with AGENT_ENABLED and GEMINI_API_KEY): the model reads
-  the request and returns JSON. It receives only the request text, today's
-  date and the campus's session, menu and item names; never supplier
-  details, money, stock or people. Its output is validated and mapped to
-  ids locally; any failure falls back to RuleReader.
+
+5 Dec 2026: which workflow a message asks for is decided once per turn, by
+app/agent/planner.py (Gemini or its rules). This module no longer makes a
+second, competing Gemini call: that call could not even choose "what needs
+attention" and sent such requests to the stock-difference job. A workflow
+is also never inherited from an earlier turn; earlier details are merged
+only when the message continues the same workflow.
 
 Names are matched to records of the user's campus only.
 """
 
 import calendar
-import json
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import date, timedelta
 
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
 from app.models.master_data import Category, Item, MealSession, Menu
 from app.models.user import User
 
@@ -55,13 +55,20 @@ class Intent:
     category_id: int | None = None
     reader: str = "rules"
     notes: list[str] = field(default_factory=list)
+    # Operations tools (4 Dec 2026): the planned tool and its arguments, kept
+    # so a follow-up answer can fill what is still missing.
+    tool: str | None = None
+    args: dict = field(default_factory=dict)
+    # One of app/agent/conversation.CATEGORIES (internal; never shown).
+    category: str | None = None
 
     def merge(self, earlier: dict | None) -> "Intent":
         """Fills gaps from the previous turn (answers to a clarification)."""
         if not earlier:
             return self
         for key, value in earlier.items():
-            if key in ("reader", "notes"):
+            # Never the workflow or the tool: those come from this message.
+            if key in ("reader", "notes", "tool", "args", "workflow", "category", "question") or not hasattr(self, key):
                 continue
             if getattr(self, key, None) in (None, "elapsed") and value not in (None, ""):
                 if key == "compare" and self.compare != "elapsed":
@@ -268,83 +275,23 @@ def rule_read(text_raw: str, today: date, names: dict) -> Intent:
     return intent
 
 
-# ============================================================
-# OPTIONAL EXTERNAL MODEL
-# ============================================================
-
 def llm_available() -> bool:
-    return bool(settings.AGENT_ENABLED and settings.GEMINI_API_KEY)
+    from app.agent import llm
+
+    return llm.available()
 
 
-PROMPT = """You read requests to a kitchen management assistant and return JSON only.
-Today is {today}. Fields (use null when not stated):
-workflow: one of "plan_procure" (plan a meal and what to buy), "explain_spending" (why spending changed),
-  "stock_difference" (a physical count differs from the system), or null;
-plan_date: YYYY-MM-DD for a meal or count date; date_from, date_to: YYYY-MM-DD for a spending period;
-compare: "elapsed" (same days earlier), "full" (whole months) or "previous" (equal period before);
-headcount: integer; meal_session, menu, item: copy EXACTLY one name from these lists or null.
-Meal sessions: {sessions}
-Menus: {menus}
-Items: {items}
-Request: {request}"""
-
-
-def gemini_read(text: str, today: date, names: dict) -> Intent:
-    from google import genai
-    from google.genai import types
-
-    client = genai.Client(api_key=settings.GEMINI_API_KEY,
-                          http_options=types.HttpOptions(timeout=int(settings.AGENT_LLM_TIMEOUT_SECONDS * 1000)))
-    prompt = PROMPT.format(today=today.isoformat(), request=text[:1000],
-                           sessions=json.dumps([n for _i, n in names["sessions"]]),
-                           menus=json.dumps([n for _i, n, _s in names["menus"]]),
-                           items=json.dumps([n for _i, n in names["items"]][:400]))
-    response = client.models.generate_content(
-        model=settings.GEMINI_MODEL, contents=prompt,
-        config=types.GenerateContentConfig(temperature=0, response_mime_type="application/json"))
-    data = json.loads(response.text or "{}")
-    intent = Intent(reader="gemini")
-    if data.get("workflow") in WORKFLOWS:
-        intent.workflow = data["workflow"]
-    for key in ("plan_date", "date_from", "date_to"):
-        try:
-            intent.__setattr__(key, date.fromisoformat(str(data.get(key))).isoformat() if data.get(key) else None)
-        except ValueError:
-            pass
-    if data.get("compare") in ("elapsed", "full", "previous"):
-        intent.compare = data["compare"]
-    if isinstance(data.get("headcount"), int) and 0 < data["headcount"] <= 100000:
-        intent.headcount = data["headcount"]
-
-    def lookup(rows, value):
-        value = (value or "").strip().lower()
-        return next((r[0] for r in rows if r[1].lower() == value), None) if value else None
-
-    intent.meal_session_id = lookup(names["sessions"], data.get("meal_session"))
-    intent.menu_id = lookup(names["menus"], data.get("menu"))
-    intent.item_id = lookup(names["items"], data.get("item"))
-    return intent
-
-
-def understand(db: Session, user: User, text: str, today: date, earlier: dict | None, trace) -> Intent:
-    names = campus_names(db, user)
-    rules = rule_read(text, today, names)
-    intent = rules
-    if llm_available():
-        try:
-            # The model sees session, menu and item names only (categories
-            # are matched by the built-in rules below).
-            intent = gemini_read(text, today, {key: names[key] for key in ("sessions", "menus", "items")})
-            # Rules fill anything the model left out.
-            for key, value in rules.as_dict().items():
-                if key not in ("reader", "notes", "compare") and getattr(intent, key) is None and value is not None:
-                    setattr(intent, key, value)
-            trace.record("llm", "gemini_read", {"model": settings.GEMINI_MODEL}, {"intent": intent.as_dict()})
-        except Exception as exc:  # network, quota, bad JSON: fall back safely
-            trace.record("llm", "gemini_read", {"model": settings.GEMINI_MODEL},
-                         {"error": type(exc).__name__, "fallback": "rules"}, ok=False)
-            intent = rules
-            intent.notes.append("The external AI model was unavailable, so the request was read with the built-in rules.")
-    intent.merge(earlier if (earlier and (not intent.workflow or intent.workflow == earlier.get("workflow"))) else None)
+def understand(db: Session, user: User, text: str, today: date, trace, workflow: str | None = None,
+               earlier: dict | None = None, reader: str = "rules") -> Intent:
+    """The details of a Stage 12 request (dates, item, period). `workflow` is
+    the planner's choice; without one the rules' keyword reading is used.
+    `earlier` (the previous turn's intent) is merged only when this message
+    continues that same workflow."""
+    intent = rule_read(text, today, campus_names(db, user))
+    if workflow:
+        intent.workflow = workflow
+    intent.reader = reader
+    if earlier and earlier.get("workflow") and earlier.get("workflow") == intent.workflow:
+        intent.merge(earlier)
     trace.record("understand", "read_request", {"text": text[:500]}, {"intent": intent.as_dict()})
     return intent

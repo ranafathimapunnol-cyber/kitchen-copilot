@@ -2,15 +2,12 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
 
 import { api, clearCsrfToken } from "@/lib/api/client";
 import { ENDPOINTS } from "@/lib/api/endpoints";
 import type { User } from "@/types";
 
 export function useAuth() {
-  const router = useRouter();
-
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -73,7 +70,9 @@ export function useAuth() {
     } finally {
       clearCsrfToken();
       setUser(null);
-      router.replace("/login");
+      // A full page load, so no screen, cache or in-memory state from the
+      // signed-out session survives.
+      window.location.replace("/login");
     }
   };
 

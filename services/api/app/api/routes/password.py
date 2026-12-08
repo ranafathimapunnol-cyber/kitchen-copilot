@@ -79,6 +79,16 @@ class MessageResponse(BaseModel):
 class PasswordChangedResponse(BaseModel):
     message: str
     confirmation_email_sent: bool
+    # Where this account signs in (a fixed page, never taken from the request).
+    sign_in_path: str = "/login"
+
+
+def sign_in_path(user) -> str:
+    from app.models.user import UserRole
+
+    if user.role == UserRole.SUPER_ADMIN or user.campus_id is None:
+        return "/organisation/login" if user.organization_id else "/platform/login"
+    return "/login"
 
 
 # ============================================================
@@ -163,6 +173,7 @@ def _complete(
     return PasswordChangedResponse(
         message=message,
         confirmation_email_sent=emailed,
+        sign_in_path=sign_in_path(user),
     )
 
 

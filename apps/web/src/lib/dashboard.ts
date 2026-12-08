@@ -42,8 +42,6 @@ export type DashboardOverview = {
     dishes_today: number;
   };
   planning?: {
-    upcoming: { id: number; plan_number: string; plan_date: string; status: string; meal_session_name: string | null; expected_headcount: number }[];
-    draft_plans: number;
     draft_standards: number;
     approved_standards: number;
   };
@@ -107,7 +105,6 @@ export function attentionItems(data: DashboardOverview): AttentionItem[] {
     { label: "Draft kitchen issues to confirm", href: "/dashboard/kitchen-issues", count: kitchen?.draft_issues ?? 0 },
     { label: "Draft outsourced deliveries to confirm", href: "/dashboard/outsourced-food", count: outsourced?.draft_deliveries ?? 0 },
     { label: "Outsourced food waiting for its meal record", href: "/dashboard/outsourced-food", count: outsourced?.waiting_for_meal_record ?? 0 },
-    { label: "Draft meal plans", href: "/dashboard/meal-plans", count: planning?.draft_plans ?? 0 },
     { label: "Draft portion standards to approve", href: "/dashboard/portion-standards", count: planning?.draft_standards ?? 0 },
   ].filter((item) => item.count > 0);
 }

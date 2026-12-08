@@ -10,6 +10,8 @@ export type OrderLineDraft = {
   quantity: string;
   unitId: string;
   remarks: string;
+  /** Expected price per unit (optional; 5 Dec 2026). */
+  rate?: string;
 };
 
 export type OrderDraft = {
@@ -20,7 +22,7 @@ export type OrderDraft = {
   lines: OrderLineDraft[];
 };
 
-export type OrderLineErrors = Partial<Record<"item" | "quantity" | "unit", string>>;
+export type OrderLineErrors = Partial<Record<"item" | "quantity" | "unit" | "rate", string>>;
 
 export type OrderErrors = {
   supplier?: string;
@@ -69,6 +71,9 @@ export function validateOrderDraft(
     if (!validQuantity(line.quantity)) {
       lineErrors.quantity = "Enter a quantity above 0 with up to 3 decimal places.";
     }
+    if ((line.rate ?? "").trim() && !validRate(line.rate ?? "")) {
+      lineErrors.rate = "Enter a price of 0 or more with up to 4 decimal places.";
+    }
     if (!line.unitId) lineErrors.unit = "Choose a unit.";
     else if (line.itemId && !unitsFor(line).includes(line.unitId)) {
       lineErrors.unit = "This unit cannot be used for the item.";
@@ -89,7 +94,41 @@ export function orderPayload(draft: OrderDraft) {
       quantity: line.quantity.trim(),
       unit_id: Number(line.unitId),
       remarks: line.remarks.trim() || null,
+      // Optional estimate; left out when blank (the API stores no price).
+      ...((line.rate ?? "").trim() ? { unit_rate: (line.rate ?? "").trim() } : {}),
     })),
+  };
+}
+
+/** Up to 14 whole digits and 4 decimal places, zero or more. */
+const RATE = /^\d{1,14}(\.\d{1,4})?$/;
+
+export function validRate(text: string): boolean {
+  return RATE.test(text.trim());
+}
+
+/** Quantity x price in whole paise, exactly (no floating point), or null. */
+function linePaise(quantity: string, rate: string | undefined): bigint | null {
+  if (!validQuantity(quantity) || !rate || !validRate(rate)) return null;
+  const scaled = (text: string, places: number) => {
+    const [whole, fraction = ""] = text.trim().split(".");
+    return BigInt(whole + fraction.padEnd(places, "0"));
+  };
+  const product = scaled(quantity, 3) * scaled(rate, 4);        // 7 decimal places
+  return (product + BigInt(50000)) / BigInt(100000);                          // to paise, rounded half up
+}
+
+const rupeesText = (paise: bigint) => `${paise / BigInt(100)}.${String(paise % BigInt(100)).padStart(2, "0")}`;
+
+/** Each line's estimated amount ("525.00" or null) and the order's total:
+ * the sum of priced lines, or null when no line has a price. */
+export function orderTotals(lines: Pick<OrderLineDraft, "quantity" | "rate">[]) {
+  const amounts = lines.map((line) => linePaise(line.quantity, line.rate));
+  const priced = amounts.filter((a): a is bigint => a !== null);
+  return {
+    lines: amounts.map((a) => (a === null ? null : rupeesText(a))),
+    total: priced.length ? rupeesText(priced.reduce((sum, a) => sum + a, BigInt(0))) : null,
+    priced: priced.length,
   };
 }
 

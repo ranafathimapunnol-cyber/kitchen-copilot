@@ -22,6 +22,11 @@ class Purchase(CampusScoped, Base):
         CheckConstraint("extra_charges >= 0", name="ck_purchase_extra_charges"),
         CheckConstraint("subtotal >= 0", name="ck_purchase_subtotal"),
         CheckConstraint("grand_total >= 0", name="ck_purchase_grand_total"),
+        CheckConstraint("due_date IS NULL OR due_date >= purchase_date", name="ck_purchase_due_date"),
+        CheckConstraint("tax_amount IS NULL OR tax_amount >= 0", name="ck_purchase_tax"),
+        CheckConstraint("verification_status IS NULL OR verification_status IN "
+                        "('DRAFT', 'PENDING', 'VERIFIED', 'REJECTED')", name="ck_purchase_verification_status"),
+        CheckConstraint("(verified_at IS NULL) = (verified_by IS NULL)", name="ck_purchase_verified_pair"),
         CheckConstraint(
             "(duplicate_reviewed_at IS NULL) = (duplicate_reviewed_by IS NULL)",
             name="ck_purchase_duplicate_review_complete",
@@ -72,6 +77,15 @@ class Purchase(CampusScoped, Base):
     )
     duplicate_review_note: Mapped[str | None] = mapped_column(String(500))
     # The purchase order this bill was entered against, if any (Stage 3).
+    # M9 (5 Dec 2026): due date, tax and verification. Verification
+    # (DRAFT / PENDING / VERIFIED / REJECTED; NULL = recorded before M9) is
+    # separate from payment status, which comes from recorded payments.
+    due_date: Mapped[date | None] = mapped_column(Date)
+    tax_amount: Mapped[Decimal | None] = mapped_column(Numeric(18, 2))
+    verification_status: Mapped[str | None] = mapped_column(String(20))
+    verified_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    verification_note: Mapped[str | None] = mapped_column(String(500))
     purchase_order_id: Mapped[int | None] = mapped_column(
         ForeignKey("purchase_orders.id", name="fk_purchases_purchase_order_id"),
         index=True,
@@ -219,6 +233,7 @@ class PurchaseOrderItem(CampusScoped, Base):
     __tablename__ = "purchase_order_items"
     __table_args__ = (
         CheckConstraint("quantity > 0", name="ck_purchase_order_item_quantity"),
+        CheckConstraint("unit_rate IS NULL OR unit_rate >= 0", name="ck_purchase_order_item_rate"),
         UniqueConstraint("purchase_order_id", "item_id", name="uq_purchase_order_item"),
     )
 
@@ -230,6 +245,9 @@ class PurchaseOrderItem(CampusScoped, Base):
     quantity: Mapped[Decimal] = mapped_column(Numeric(18, 3), nullable=False)
     unit_id: Mapped[int] = mapped_column(ForeignKey("units.id"), nullable=False)
     remarks: Mapped[str | None] = mapped_column(String(500))
+    # M9: the expected price per unit of the order line (an estimate; the
+    # supplier bill stays the cost of record). NULL = not given.
+    unit_rate: Mapped[Decimal | None] = mapped_column(Numeric(18, 4))
 
 
 class GoodsReceipt(CampusScoped, Base):

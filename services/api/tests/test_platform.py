@@ -14,6 +14,7 @@ from sqlalchemy import func, text
 from sqlalchemy.exc import DBAPIError
 
 from app.api import platform_auth
+from app.core.clock import campus_today
 from app.core.config import settings
 from app.core.security import create_access_token, create_platform_token
 from app.models import AuditLog, Campus, Organization, User
@@ -191,16 +192,17 @@ def test_overview_figures_come_from_the_database(client, db, world, root):
     totals = data["totals"]
     assert (totals["campuses"], totals["active_campuses"], totals["inactive_campuses"]) == (2, 2, 0)
     assert totals["users"] == db.query(func.count(User.id)).filter(User.campus_id.isnot(None)).scalar() == 6
-    expected = db.query(func.sum(Purchase.grand_total)).filter(
-        Purchase.purchase_date.between(date(2026, 11, 1), date(2026, 11, 30))).scalar()
-    assert Decimal(totals["purchases_total"]) == expected == Decimal("1500.00")
-    by_code = {c["code"]: c for c in data["campuses"]}
-    assert Decimal(by_code[world.a.campus.code]["purchases"]["total"]) == Decimal("1000.00")
+    # Campus bills exist in the period, but no financial figure reaches the
+    # platform (owner request 7 Dec 2026).
+    assert db.query(func.sum(Purchase.grand_total)).filter(
+        Purchase.purchase_date.between(date(2026, 11, 1), date(2026, 11, 30))).scalar() == Decimal("1500.00")
+    assert not {"purchases_total", "bills", "outstanding_payables"} & set(totals)
+    assert all("purchases" not in c and "outstanding_payables" not in c["operations"] for c in data["campuses"])
     # Filters.
     one = ok(client.get(f"{P}/overview", params={"campus_id": world.b.campus.id}))
     assert [c["id"] for c in one["campuses"]] == [world.b.campus.id]
     october = ok(client.get(f"{P}/overview", params={"date_from": "2026-10-01", "date_to": "2026-10-31"}))
-    assert october["totals"]["purchases_total"] == "0.00"
+    assert october["totals"]["headcount"] == 0
     assert client.get(f"{P}/overview", params={"date_from": "2026-11-30", "date_to": "2026-11-01"}).status_code == 422
 
 
@@ -289,35 +291,51 @@ def test_health_reports_status_without_secrets(client, db, root, monkeypatch):
     assert set(checks) >= {"api", "database", "jobs", "ai", "storage", "email", "erp", "campuses"}
 
 
-def test_erp_not_configured_then_contract_pending_and_never_fabricated(client, db, world, root, monkeypatch):
+def test_erp_not_configured_then_configured_and_synced_by_the_platform(client, db, world, root, monkeypatch):
+    import httpx
+
     platform_as(client, root)
     campus = world.a.campus.id
     items = ok(client.get(f"{P}/integrations"))["items"]
-    assert {i["state"] for i in items} == {"NOT_CONFIGURED"} and all(i["label"] == "ERP connection not configured" for i in items)
+    assert {i["state"] for i in items} == {"NOT_CONFIGURED"} and all(i["label"] == "Headcount API not configured" for i in items)
     run = ok(client.post(f"{P}/campuses/{campus}/integrations/erp-headcount/sync"))
     assert run["status"] == "NOT_CONFIGURED" and run["records_received"] == 0
 
+    # Plain HTTP only to this machine (the local mock); anything else needs HTTPS.
     assert client.put(f"{P}/campuses/{campus}/integrations/erp-headcount",
                       json={"is_enabled": True, "base_url": "http://plain-http.example"}).status_code == 422
+    assert client.put(f"{P}/campuses/{campus}/integrations/erp-headcount",
+                      json={"is_enabled": True, "base_url": "http://localhost.evil.example:5050"}).status_code == 422
     ok(client.put(f"{P}/campuses/{campus}/integrations/erp-headcount",
-                  json={"is_enabled": True, "base_url": "https://erp.campus.example/api"}))
-    still = ok(client.get(f"{P}/integrations"))
-    assert still["credential"] == "not set"
-    assert next(i for i in still["items"] if i["campus_id"] == campus)["state"] == "NOT_CONFIGURED"
+                  json={"is_enabled": True, "base_url": "http://host.docker.internal:5050"}))
+    listed = ok(client.get(f"{P}/integrations"))
+    assert listed["contract"] == "headcount-v1" and listed["credential"] == "not set"
+    assert next(i for i in listed["items"] if i["campus_id"] == campus)["state"] == "READY"
 
     monkeypatch.setattr(settings, "ERP_HEADCOUNT_API_TOKEN", "tok-789")
-    status = next(i for i in ok(client.get(f"{P}/integrations"))["items"] if i["campus_id"] == campus)
-    assert status["state"] == "AWAITING_CONTRACT" and "tok-789" not in str(status)
+    day = campus_today().isoformat()
+    answer = {"campus": "X", "data": [{"date": day, "meal_session": "Lunch", "headcount": 120}]}
+    real = erp_headcount.fetch_headcounts
+
+    def fetch(transport, date_from, date_to):
+        transport.client_factory = lambda **kw: httpx.Client(
+            transport=httpx.MockTransport(lambda r: httpx.Response(200, json=answer)), **kw)
+        return real(transport, date_from, date_to)
+
+    monkeypatch.setattr(erp_headcount, "fetch_headcounts", fetch)
     run = ok(client.post(f"{P}/campuses/{campus}/integrations/erp-headcount/sync"))
-    assert run["status"] == "CONTRACT_PENDING" and run["records_applied"] == 0
-    assert db.query(ErpHeadcountImport).count() == 0
+    assert run["status"] == "SUCCEEDED" and run["records_applied"] == 1 and "tok-789" not in str(run)
+    assert db.query(ErpHeadcountImport).filter_by(campus_id=campus).count() == 1
+    # Written on the campus, under the campus's audit log, by the platform account.
+    created = db.query(AuditLog).filter_by(entity_type="MEAL_RECORD", action="CREATE").one()
+    assert created.campus_id == campus and created.details["source"] == "ERP_HEADCOUNT"
     assert [a.action for a in audits(db) if a.target_type == "CAMPUS_INTEGRATION"] == [
         "ERP_SYNC", "CONFIGURE_INTEGRATION", "ERP_SYNC"]
 
 
 def test_erp_import_plan_is_idempotent(db, world):
     a = world.a.campus.id
-    rec = lambda key, count: erp_headcount.HeadcountRecord(key, date(2026, 11, 27), 1, count)  # noqa: E731
+    rec = lambda key, count: erp_headcount.HeadcountRecord(key, date(2026, 11, 27), "LUNCH", count)  # noqa: E731
     db.add(ErpHeadcountImport(campus_id=a, external_key="K1", payload_hash=rec("K1", 100).content_hash()))
     db.add(ErpHeadcountImport(campus_id=a, external_key="K2", payload_hash=rec("K2", 50).content_hash()))
     db.commit()
@@ -379,7 +397,198 @@ def test_a_new_platform_account_sets_its_password_by_link_and_it_is_platform_aud
     response = client.post("/api/auth/password/setup", json={"token": token, "new_password": "A-strong-pass-123",
                                                              "confirm_password": "A-strong-pass-123"})
     assert response.status_code == 200, response.text
+    assert response.json()["sign_in_path"] == "/platform/login"
     assert settings.ACCESS_COOKIE_NAME not in response.cookies          # no campus session is started
     assert db.query(AuditLog).filter(AuditLog.entity_id == user.id).count() == 0
     assert {a.target_id for a in audits(db) if a.target_type == "USER"} == {user.id}
     ok(client.post(f"{P}/auth/login", json={"email": "owner@example.com", "password": "A-strong-pass-123"}))
+
+
+FINANCIAL_KEYS = {"purchases", "purchases_total", "bills", "bill_count", "outstanding_payables", "open_bills",
+                  "amount", "grand_total", "spend", "paid", "payments", "outstanding", "payables"}
+
+
+def _keys(value) -> set[str]:
+    if isinstance(value, dict):
+        return set(value) | set().union(*(_keys(v) for v in value.values()))
+    if isinstance(value, list):
+        return set().union(*(_keys(v) for v in value)) if value else set()
+    return set()
+
+
+def test_no_campus_financial_figure_reaches_the_platform(client, db, world, root):
+    """Organisation users (root and organisation-scoped) get no campus bill,
+    purchase, payable or payment figure from any platform read; campus
+    managers still read their own bills."""
+    org = Organization(name="Hill Schools", code="HILL")
+    db.add(org)
+    db.flush()
+    db.execute(text("UPDATE campuses SET organization_id = :o WHERE id = :c"), {"o": org.id, "c": world.a.campus.id})
+    owner = User(campus_id=None, organization_id=org.id, full_name="Hill Owner", email="owner@test.com",
+                 password_hash=PASSWORD_HASH, role=UserRole.SUPER_ADMIN, is_active=True)
+    db.add(owner)
+    db.commit()
+    period = {"date_from": "2026-11-01", "date_to": "2026-11-30"}
+    for user in (root, owner):
+        platform_as(client, user)
+        for path in ("/overview", "/analytics", "/campuses", f"/campuses/{world.a.campus.id}", "/integrations", "/health"):
+            body = ok(client.get(f"{P}{path}", params=period if path in ("/overview", "/analytics") else None))
+            leaked = _keys(body) & FINANCIAL_KEYS
+            assert not leaked, (user.email, path, leaked)
+    analytics = ok(client.get(f"{P}/analytics", params=period))
+    row = analytics["campuses"][0]
+    assert {"headcount", "consumption_records", "waste_entries", "open_tasks", "active_users", "stock"} <= set(row)
+    # Campus rows carry operational counts under "activity"; the detail keeps
+    # its "period" date range alongside them.
+    detail = ok(client.get(f"{P}/campuses/{world.a.campus.id}", params=period))
+    assert set(detail["activity"]) == {"headcount", "consumption_records", "waste_entries", "open_tasks"}
+    assert detail["period"] == period
+    # Campus-level bill access is unchanged.
+    act_as(client, world.a.manager)
+    assert client.get("/api/purchases").status_code == 200
+
+
+# ---------------- organisations (owner request 7 Dec 2026) ----------------
+
+def _org_with_owner(db, world, code="HILL"):
+    org = Organization(name=f"{code.title()} Schools", code=code)
+    db.add(org)
+    db.flush()
+    db.execute(text("UPDATE campuses SET organization_id = :o WHERE id = :c"), {"o": org.id, "c": world.a.campus.id})
+    owner = User(campus_id=None, organization_id=org.id, full_name=f"{code} Owner", email=f"{code.lower()}@test.com",
+                 password_hash=PASSWORD_HASH, role=UserRole.SUPER_ADMIN, is_active=True)
+    db.add(owner)
+    db.commit()
+    return org, owner
+
+
+def test_organisation_detail_edit_and_status_with_audit(client, db, world, root):
+    org, owner = _org_with_owner(db, world)
+    platform_as(client, root)
+    listed = ok(client.get(f"{P}/organizations"))["items"]
+    assert [(o["code"], o["campus_count"]) for o in listed] == [("HILL", 1)]
+    detail = ok(client.get(f"{P}/organizations/{org.id}", params={"date_from": "2026-11-01", "date_to": "2026-11-30"}))
+    assert [c["id"] for c in detail["campuses"]] == [world.a.campus.id]
+    assert [o["email"] for o in detail["owners"]] == ["hill@test.com"]
+    assert detail["totals"]["campuses"] == 1 and "headcount" in detail["campuses"][0]
+    assert not _keys(detail) & FINANCIAL_KEYS
+    assert client.get(f"{P}/organizations/999999").status_code == 404
+
+    assert ok(client.patch(f"{P}/organizations/{org.id}", json={"name": "  Hill   Group "}))["name"] == "Hill Group"
+    other = ok(client.post(f"{P}/organizations", json={"name": "Valley", "code": "VAL"}), 201)
+    assert client.patch(f"{P}/organizations/{other['id']}", json={"name": "hill group"}).status_code == 409
+    assert client.post(f"{P}/organizations/{org.id}/deactivate", json={"reason": "x"}).status_code == 422
+    assert ok(client.post(f"{P}/organizations/{org.id}/deactivate", json={"reason": "Contract ended"}))["is_active"] is False
+    assert client.post(f"{P}/organizations/{org.id}/deactivate", json={"reason": "again"}).status_code == 409
+    [update] = [a for a in audits(db, "UPDATE") if a.target_type == "ORGANIZATION"]
+    assert update.details["changes"]["name"] == {"from": "Hill Schools", "to": "Hill Group"}
+    assert audits(db, "DEACTIVATE")[-1].details["reason"] == "Contract ended"
+
+    # The organisation's Owner is signed out and cannot sign in; its campus keeps working.
+    platform_as(client, owner)
+    assert client.get(f"{P}/auth/me").status_code == 401
+    client.cookies.clear()
+    client.headers.update({settings.CSRF_HEADER_NAME: client.get("/api/auth/csrf").json()["csrf_token"]})
+    assert client.post(f"{P}/auth/login", json={"email": "hill@test.com", "password": PASSWORD,
+                                                 "portal": "organisation"}).status_code == 401
+    assert audits(db, "LOGIN")[-1].details["reason"] == "organisation_inactive"
+    act_as(client, world.a.manager)
+    assert client.get("/api/auth/me").status_code == 200
+    assert db.get(Campus, world.a.campus.id).organization_id == org.id          # nothing unlinked
+
+    platform_as(client, root)
+    # No campus is placed in a deactivated organisation...
+    assert client.post(f"{P}/campuses", json={"name": "New Campus", "code": "NEW", "organization_id": org.id}).status_code == 422
+    # ...but editing a campus already in it keeps it there.
+    edited = ok(client.patch(f"{P}/campuses/{world.a.campus.id}", json={"name": world.a.campus.name, "organization_id": org.id}))
+    assert edited["organization_id"] == org.id
+    ok(client.post(f"{P}/organizations/{org.id}/activate"))
+    platform_as(client, owner)
+    assert ok(client.get(f"{P}/auth/me"))["email"] == "hill@test.com"
+
+
+def test_an_owner_sees_only_its_organisation_and_cannot_manage_organisations(client, db, world, root):
+    org, owner = _org_with_owner(db, world)
+    other = Organization(name="Valley", code="VAL")
+    db.add(other)
+    db.commit()
+    platform_as(client, owner)
+    assert [o["id"] for o in ok(client.get(f"{P}/organizations"))["items"]] == [org.id]
+    assert ok(client.get(f"{P}/organizations/{org.id}"))["id"] == org.id
+    assert client.get(f"{P}/organizations/{other.id}").status_code == 404
+    assert client.patch(f"{P}/organizations/{org.id}", json={"name": "Mine"}).status_code == 403
+    assert client.post(f"{P}/organizations/{org.id}/deactivate", json={"reason": "Closing"}).status_code == 403
+    assert client.post(f"{P}/organizations", json={"name": "New", "code": "NEW"}).status_code == 403
+    assert db.get(Organization, org.id).name == "Hill Schools"
+
+
+def test_health_reports_the_background_jobs_from_real_settings(client, db, root, monkeypatch):
+    platform_as(client, root)
+    monkeypatch.setattr(settings, "AUTOMATION_ENABLED", False)
+    jobs = next(c for c in ok(client.get(f"{P}/health"))["checks"] if c["key"] == "jobs")
+    assert jobs["state"] == "off"
+    monkeypatch.setattr(settings, "AUTOMATION_ENABLED", True)
+    from app.services.automation import dispatch
+    monkeypatch.setattr(dispatch, "broker_enabled", lambda: False)
+    jobs = next(c for c in ok(client.get(f"{P}/health"))["checks"] if c["key"] == "jobs")
+    assert jobs["state"] == "ok" and "inside the API" in jobs["detail"]
+
+
+# ---------------- separate entry pages (owner request 7 Dec 2026) ----------------
+
+def _login(client, email, portal=None, password=PASSWORD):
+    client.cookies.clear()
+    client.headers.update({settings.CSRF_HEADER_NAME: client.get("/api/auth/csrf").json()["csrf_token"]})
+    body = {"email": email, "password": password, **({"portal": portal} if portal else {})}
+    return client.post(f"{P}/auth/login", json=body)
+
+
+def test_each_platform_account_signs_in_only_on_its_own_entry_page(client, db, world, root):
+    org, owner = _org_with_owner(db, world)
+    # Platform administrator: the platform page (the default) only.
+    assert ok(_login(client, "root@test.com", "platform"))["organization_id"] is None
+    refused = _login(client, "root@test.com", "organisation")
+    assert refused.status_code == 403 and "platform sign-in page" in refused.json()["detail"]
+    assert settings.PLATFORM_ACCESS_COOKIE_NAME not in refused.cookies
+
+    # Organisation Owner: the organisation page only.
+    me = ok(_login(client, "hill@test.com", "organisation"))
+    assert me["organization_id"] == org.id
+    assert ok(client.get(f"{P}/auth/me"))["email"] == "hill@test.com"
+    assert [o["id"] for o in ok(client.get(f"{P}/organizations"))["items"]] == [org.id]
+    assert client.patch(f"{P}/organizations/{org.id}", json={"name": "Mine"}).status_code == 403
+    for portal in ("platform", None):
+        refused = _login(client, "hill@test.com", portal)
+        assert refused.status_code == 403 and "organisation sign-in page" in refused.json()["detail"]
+        assert client.get(f"{P}/auth/me").status_code == 401                     # no session started
+
+    # Wrong passwords say nothing about the account or its page.
+    bad = _login(client, "hill@test.com", "platform", password="wrong")
+    assert bad.status_code == 401 and "organisation" not in bad.json()["detail"].lower()
+    # Every attempt is audited with its reason and entry page.
+    reasons = [(a.outcome, a.details.get("reason"), a.details.get("portal")) for a in audits(db, "LOGIN")]
+    assert ("FAILURE", "wrong_portal", "organisation") in reasons and ("FAILURE", "wrong_portal", "platform") in reasons
+    assert ("SUCCESS", None, "organisation") in reasons
+    assert _login(client, "x@test.com", "elsewhere").status_code == 422           # only the two entry pages
+
+
+def test_campus_accounts_cannot_use_the_organisation_page_and_owners_not_the_campus_page(client, db, world, root):
+    _org, owner = _org_with_owner(db, world)
+    for user in (world.a.admin, world.a.manager, world.a.staff):
+        refused = _login(client, user.email, "organisation")
+        assert refused.status_code == 401 and settings.PLATFORM_ACCESS_COOKIE_NAME not in refused.cookies
+    assert audits(db, "LOGIN")[-1].details["reason"] == "not_platform_account"
+    campus = client.post("/api/auth/login", json={"email": owner.email, "password": PASSWORD})
+    assert campus.status_code == 403 and "organisation sign-in page" in campus.json()["detail"]
+    assert settings.ACCESS_COOKIE_NAME not in campus.cookies
+
+
+def test_password_links_send_each_account_to_its_own_sign_in_page(db, world):
+    from app.api.routes.password import sign_in_path
+
+    _org, owner = _org_with_owner(db, world)
+    root = User(campus_id=None, full_name="Root", email="r@test.com", password_hash=PASSWORD_HASH,
+                role=UserRole.SUPER_ADMIN, is_active=True)
+    assert sign_in_path(owner) == "/organisation/login"
+    assert sign_in_path(root) == "/platform/login"
+    assert {sign_in_path(u) for u in (world.a.admin, world.a.manager, world.a.staff)} == {"/login"}

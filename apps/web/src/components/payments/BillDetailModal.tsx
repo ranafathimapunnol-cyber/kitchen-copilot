@@ -2,10 +2,10 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { Plus } from "lucide-react";
+import { FileDown, Plus } from "lucide-react";
 
-import { api } from "@/lib/api/client";
-import { billOutsourcedLinksEndpoint, billPaymentsEndpoint, supplierBillEndpoint } from "@/lib/api/endpoints";
+import { api, apiDownload } from "@/lib/api/client";
+import { billOutsourcedLinksEndpoint, billPaymentsEndpoint, supplierBillEndpoint, supplierBillPdfEndpoint } from "@/lib/api/endpoints";
 import {
   errorMessage,
   formatDay,
@@ -110,6 +110,29 @@ export default function BillDetailModal({
     };
   }, [purchaseId, reloadKey]);
 
+  const [downloading, setDownloading] = useState(false);
+  const [downloadError, setDownloadError] = useState("");
+
+  async function downloadPdf() {
+    setDownloading(true);
+    setDownloadError("");
+    try {
+      const { blob, filename } = await apiDownload(supplierBillPdfEndpoint(purchaseId));
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename ?? `bill-${purchaseId}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (err: unknown) {
+      setDownloadError(errorMessage(err, "The PDF could not be made."));
+    } finally {
+      setDownloading(false);
+    }
+  }
+
   const bill = data?.bill;
   const balance = data?.balance;
   const payable = balance ? toAmount(balance.outstanding) > 0 : false;
@@ -126,13 +149,19 @@ export default function BillDetailModal({
           : undefined
       }
       footer={
-        canRecord && payable && balance ? (
-          <Button
-            icon={<Plus size={15} aria-hidden />}
-            onClick={() => onRecordPayment(balance)}
-          >
-            Record payment
-          </Button>
+        bill && balance ? (
+          <div className="flex w-full flex-wrap items-center justify-end gap-2">
+            {downloadError && <span className="mr-auto text-sm text-red-700">{downloadError}</span>}
+            <Button variant="secondary" icon={<FileDown size={15} aria-hidden />} loading={downloading}
+              onClick={() => void downloadPdf()} data-bill-pdf>
+              Download PDF
+            </Button>
+            {canRecord && payable && (
+              <Button icon={<Plus size={15} aria-hidden />} onClick={() => onRecordPayment(balance)}>
+                Record payment
+              </Button>
+            )}
+          </div>
         ) : undefined
       }
     >
@@ -160,6 +189,12 @@ export default function BillDetailModal({
               >
                 Against {bill.purchase_order_number}
               </Link>
+            )}
+            {bill.due_date && (
+              <span className={balance.overdue ? "text-sm font-medium text-red-700" : "text-sm text-slate-500"} data-bill-due>
+                {balance.overdue ? "Overdue · was due " : "Due "}
+                {formatDay(bill.due_date)}
+              </span>
             )}
           </div>
 
@@ -239,6 +274,12 @@ export default function BillDetailModal({
             <dd className="text-right tabular-nums">− {formatRupees(bill.discount)}</dd>
             <dt className="text-slate-500">Extra charges</dt>
             <dd className="text-right tabular-nums">+ {formatRupees(bill.extra_charges)}</dd>
+            {toAmount(bill.tax_amount) > 0 && (
+              <>
+                <dt className="text-slate-500">Tax</dt>
+                <dd className="text-right tabular-nums">+ {formatRupees(bill.tax_amount)}</dd>
+              </>
+            )}
             <div aria-hidden className="col-span-2 my-1 border-t border-slate-200" />
             <dt className="font-semibold text-slate-900">Bill total</dt>
             <dd className="text-right font-semibold text-slate-900 tabular-nums">

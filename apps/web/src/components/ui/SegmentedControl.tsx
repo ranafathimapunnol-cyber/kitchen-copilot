@@ -35,8 +35,8 @@ export default function SegmentedControl<T extends string>({
             className={cn(
               "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-[background-color,color,box-shadow] duration-200",
               active
-                ? "bg-white text-slate-900 shadow-sm"
-                : "text-slate-600 hover:text-slate-900"
+                ? "bg-white font-semibold text-brand-800 shadow-sm ring-1 ring-brand-200"
+                : "text-slate-600 hover:bg-white/60 hover:text-slate-900"
             )}
           >
             {option.label}

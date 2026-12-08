@@ -31,7 +31,25 @@ export type BillBalance = {
   outstanding: string;
   overpaid: string;
   payment_status: PaymentStatus;
+  /** Inventory workspace (M9): sent by the bill list; optional so older
+   * callers (payments, reports) keep working unchanged. */
+  due_date?: string | null;
+  overdue?: boolean;
+  subtotal?: string;
+  tax_amount?: string | null;
+  discount?: string;
+  extra_charges?: string;
+  verification_status?: VerificationStatus;
+  purchase_order_id?: number | null;
+  purchase_order_number?: string | null;
+  item_count?: number;
+  created_by_name?: string | null;
 };
+
+// Bill verification (M9) lives in a pure module so it can be unit-tested.
+export { VERIFICATION_LABELS, verificationActions } from "@/lib/billVerification";
+export type { VerificationAction, VerificationStatus } from "@/lib/billVerification";
+import type { VerificationStatus } from "@/lib/billVerification";
 
 export type SupplierPayment = {
   id: number;
@@ -107,6 +125,13 @@ export type SupplierBill = Partial<DuplicateStatus> & {
   /** The purchase order the bill was entered against, if any (Stage 3). */
   purchase_order_id?: number | null;
   purchase_order_number?: string | null;
+  /** M9: due date, tax and verification (separate from payment status). */
+  due_date?: string | null;
+  tax_amount?: string;
+  verification_status?: VerificationStatus;
+  verified_by_name?: string | null;
+  verified_at?: string | null;
+  verification_note?: string | null;
   items: {
     id: number;
     item_id: number;

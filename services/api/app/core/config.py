@@ -1,6 +1,7 @@
+from typing import Literal
 from pathlib import Path
 
-from pydantic import SecretStr  # type: ignore
+from pydantic import AliasChoices, Field, SecretStr  # type: ignore
 from pydantic_settings import BaseSettings, SettingsConfigDict  # type: ignore
 
 
@@ -8,6 +9,11 @@ class Settings(BaseSettings):
     APP_NAME: str = "Kitchen Copilot API"
     APP_VERSION: str = "0.1.0"
     AGENT_ENABLED: bool = False
+    # System-generated operational tasks (M8): checked after stock and
+    # purchase changes and every SYSTEM_TASK_INTERVAL_SECONDS in the
+    # background (0 turns the background check off).
+    SYSTEM_TASKS_ENABLED: bool = True
+    SYSTEM_TASK_INTERVAL_SECONDS: int = 600
 
     # Private storage for supplier bill attachments (ADR-008). "local" keeps
     # files on disk, outside the repository, for development. The production
@@ -68,6 +74,11 @@ class Settings(BaseSettings):
     FRONTEND_BASE_URL: str | None = None
     PASSWORD_RESET_TOKEN_EXPIRE_MINUTES: int = 30
     PASSWORD_SETUP_TOKEN_EXPIRE_HOURS: int = 72
+    # Organisation Admin invitations (7 Dec 2026): "link" returns the
+    # single-use setup link to the inviting Platform Super Admin to copy and
+    # hand over (no email is sent; the development default); "email" sends
+    # it with the account emails instead.
+    ORG_ADMIN_INVITE_DELIVERY: Literal["link", "email"] = "link"
 
     # Rate limits for password endpoints, per rolling window.
     PASSWORD_RATE_LIMIT_WINDOW_SECONDS: int = 900
@@ -76,16 +87,38 @@ class Settings(BaseSettings):
     PASSWORD_TOKEN_ATTEMPTS_PER_IP: int = 20
 
     # Outgoing email (SMTP). Email is disabled until SMTP_HOST and
-    # EMAIL_FROM are set.
+    # EMAIL_FROM are set. The names SMTP_FROM_EMAIL, SMTP_FROM_NAME and
+    # SMTP_USE_TLS (STARTTLS) are accepted as well (automation engine, Dec
+    # 2026). Gmail: smtp.gmail.com, port 587, STARTTLS, an App Password.
+    # Configured only through the environment: never from the web app, so
+    # the API cannot be pointed at an arbitrary server.
     SMTP_HOST: str | None = None
     SMTP_PORT: int = 587
     SMTP_USERNAME: str | None = None
     SMTP_PASSWORD: SecretStr | None = None
-    SMTP_STARTTLS: bool = True
+    SMTP_STARTTLS: bool = Field(default=True, validation_alias=AliasChoices("SMTP_STARTTLS", "SMTP_USE_TLS"))
     SMTP_SSL: bool = False
     SMTP_TIMEOUT_SECONDS: float = 10.0
-    EMAIL_FROM: str | None = None
-    EMAIL_FROM_NAME: str = "Kitchen Copilot"
+    EMAIL_FROM: str | None = Field(default=None, validation_alias=AliasChoices("EMAIL_FROM", "SMTP_FROM_EMAIL"))
+    EMAIL_FROM_NAME: str = Field(default="Kitchen Copilot",
+                                 validation_alias=AliasChoices("EMAIL_FROM_NAME", "SMTP_FROM_NAME"))
+
+    # Alert and automation engine (Dec 2026, ADR-004). With a broker URL the
+    # API only queues work: Celery workers send email and run actions, and
+    # Celery Beat runs scheduled evaluation, retries and escalations (the
+    # API's own background loop then stops, so nothing runs twice). Without
+    # one, the same work runs in the API process as before.
+    AUTOMATION_ENABLED: bool = True
+    CELERY_BROKER_URL: str | None = None
+    CELERY_RESULT_BACKEND: str | None = None
+    # How often due rules, retries and escalations are looked for.
+    AUTOMATION_TICK_SECONDS: int = 60
+    EMAIL_MAX_ATTEMPTS: int = 5
+    EMAIL_RETRY_BASE_SECONDS: int = 60
+    ACTION_MAX_ATTEMPTS: int = 3
+    # A send or action left "in progress" this long was interrupted (worker
+    # restart). Emails are then failed, never re-sent blindly.
+    AUTOMATION_STALE_SECONDS: int = 600
 
     model_config = SettingsConfigDict(
         env_file=".env",

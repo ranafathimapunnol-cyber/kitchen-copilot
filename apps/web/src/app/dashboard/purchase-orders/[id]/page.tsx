@@ -16,6 +16,9 @@ import {
 } from "lucide-react";
 
 import { api } from "@/lib/api/client";
+import { canAccessPath } from "@/lib/auth/permissions";
+import { listHome } from "@/lib/inventory";
+import { rupees } from "@/lib/simple";
 import { purchaseOrderActionEndpoint, purchaseOrderEndpoint } from "@/lib/api/endpoints";
 import { orderPayload, trimQuantity, type OrderDraft } from "@/lib/orderForm";
 import { canEnterBills, errorMessage, formatDateTime, formatDay } from "@/lib/payments";
@@ -23,6 +26,7 @@ import { HISTORY_LABELS, canManageOrders, type OrderDetail } from "@/lib/purchas
 import { useAuthorization } from "@/components/layout/AuthorizationContext";
 import { OrderStatusBadge, ReceivingBadge } from "@/components/orders/OrderBadges";
 import OrderForm from "@/components/orders/OrderForm";
+import OrderTracker from "@/components/orders/OrderTracker";
 import Alert from "@/components/ui/Alert";
 import Button from "@/components/ui/Button";
 import { Card, CardHeader } from "@/components/ui/Card";
@@ -58,6 +62,7 @@ function toDraft(order: OrderDetail): OrderDraft {
       quantity: trimQuantity(line.ordered_quantity),
       unitId: String(line.unit_id),
       remarks: line.remarks ?? "",
+      rate: line.unit_rate ? String(Number(line.unit_rate)) : "",
     })),
   };
 }
@@ -145,7 +150,7 @@ export default function PurchaseOrderDetailPage() {
 
   const backLink = (
     <Link
-      href="/dashboard/purchase-orders"
+      href={listHome("orders", canAccessPath(role, "/dashboard/items", permissions))}
       className="inline-flex h-10 items-center gap-2 rounded-lg border border-slate-200 bg-white px-4 text-sm font-medium text-slate-700 shadow-sm transition-colors hover:border-slate-300 hover:bg-slate-50"
     >
       <ArrowLeft size={15} aria-hidden />
@@ -265,6 +270,10 @@ export default function PurchaseOrderDetailPage() {
         </Card>
       ) : null}
 
+      {order.tracking && order.status !== "DRAFT" && (
+        <OrderTracker tracking={order.tracking} expectedDate={order.expected_date} cancelled={order.status === "CANCELLED"} />
+      )}
+
       {actionError && (
         <Alert tone="error" title="Not done">
           {actionError}
@@ -323,7 +332,7 @@ export default function PurchaseOrderDetailPage() {
           subtitle="In each order line's unit. Billed comes from bills entered against this order; received from their accepted goods receipts."
           icon={ClipboardList}
         />
-        <Table minWidth="980px">
+        <Table minWidth="1180px">
           <THead>
             <tr>
               <TH>Item</TH>
@@ -334,6 +343,8 @@ export default function PurchaseOrderDetailPage() {
               <TH align="right">Rejected</TH>
               <TH align="right">In drafts</TH>
               <TH align="right">Left to receive</TH>
+              <TH align="right">Expected price</TH>
+              <TH align="right">Est. amount</TH>
             </tr>
           </THead>
           <TBody>
@@ -376,11 +387,28 @@ export default function PurchaseOrderDetailPage() {
                   <TD align="right" className="whitespace-nowrap tabular-nums font-medium text-slate-900">
                     {q(line.left_to_receive, line.unit_symbol)}
                   </TD>
+                  <TD align="right" className="whitespace-nowrap tabular-nums text-slate-600">
+                    {line.unit_rate ? `${rupees(line.unit_rate)} / ${line.unit_symbol ?? "unit"}` : <span className="text-slate-400">—</span>}
+                  </TD>
+                  <TD align="right" className="whitespace-nowrap tabular-nums font-medium text-slate-900">
+                    {line.line_total ? rupees(line.line_total) : <span className="text-slate-400">—</span>}
+                  </TD>
                 </TR>
               );
             })}
           </TBody>
         </Table>
+        {order.estimated_total ? (
+          <p className="border-t border-slate-100 px-5 py-3 text-right text-sm text-slate-700" data-order-estimate>
+            Estimated total <span className="font-semibold tabular-nums text-slate-900">{rupees(order.estimated_total)}</span>
+            {order.priced_line_count !== order.items.length && (
+              <span className="block text-xs text-slate-500">
+                Only {order.priced_line_count} of {order.items.length} lines have an expected price.
+              </span>
+            )}
+            <span className="block text-xs text-slate-500">An estimate only; the supplier bill is the cost of record.</span>
+          </p>
+        ) : null}
       </Card>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">

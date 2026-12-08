@@ -1,11 +1,16 @@
 "use client";
 
-import { Field, TextArea, TextInput } from "@/components/ui/Field";
+import { Field, SelectInput, TextArea, TextInput } from "@/components/ui/Field";
 
-export type CampusForm = { name: string; code: string; address: string; contact_name: string; contact_email: string; contact_phone: string };
-export const EMPTY_FORM: CampusForm = { name: "", code: "", address: "", contact_name: "", contact_email: "", contact_phone: "" };
+export type CampusForm = { name: string; code: string; organization_id: string; address: string; contact_name: string; contact_email: string; contact_phone: string };
+export const EMPTY_FORM: CampusForm = { name: "", code: "", organization_id: "", address: "", contact_name: "", contact_email: "", contact_phone: "" };
 
-export function CampusFields({ form, setForm, withCode }: { form: CampusForm; setForm: (f: CampusForm) => void; withCode: boolean }) {
+/** `organizations`: those the user may choose from. An Organisation Admin's
+ * campuses always belong to their own organisation, so they are offered none. */
+export function CampusFields({ form, setForm, withCode, organizations }: {
+  form: CampusForm; setForm: (f: CampusForm) => void; withCode: boolean;
+  organizations?: { id: number; name: string; is_active: boolean }[];
+}) {
   const set = (key: keyof CampusForm) => (e: { target: { value: string } }) => setForm({ ...form, [key]: e.target.value });
   return (
     <div className="grid gap-4 sm:grid-cols-2">
@@ -13,6 +18,20 @@ export function CampusFields({ form, setForm, withCode }: { form: CampusForm; se
       {withCode && (
         <Field label="Campus code" required hint="2–30 letters, digits, - or _. Fixed once created (it appears on documents).">
           {({ id, describedBy }) => <TextInput id={id} aria-describedby={describedBy} value={form.code} onChange={set("code")} maxLength={30} />}
+        </Field>
+      )}
+      {organizations && (
+        <Field label="Organisation" className={withCode ? undefined : "sm:col-span-2"} hint="Deactivated organisations cannot take new campuses.">
+          {({ id, describedBy }) => (
+            <SelectInput id={id} aria-describedby={describedBy} value={form.organization_id} onChange={set("organization_id")}>
+              <option value="">Not assigned</option>
+              {organizations.map((o) => (
+                <option key={o.id} value={o.id} disabled={!o.is_active && String(o.id) !== form.organization_id}>
+                  {o.name}{o.is_active ? "" : " (deactivated)"}
+                </option>
+              ))}
+            </SelectInput>
+          )}
         </Field>
       )}
       <Field label="Contact person">{({ id }) => <TextInput id={id} value={form.contact_name} onChange={set("contact_name")} maxLength={150} />}</Field>
@@ -24,7 +43,7 @@ export function CampusFields({ form, setForm, withCode }: { form: CampusForm; se
 }
 
 export const formBody = (f: CampusForm) => ({
-  name: f.name, address: f.address || null, contact_name: f.contact_name || null,
+  name: f.name, organization_id: f.organization_id ? Number(f.organization_id) : null, address: f.address || null, contact_name: f.contact_name || null,
   contact_email: f.contact_email || null, contact_phone: f.contact_phone || null,
 });
 

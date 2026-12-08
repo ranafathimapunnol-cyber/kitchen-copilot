@@ -132,10 +132,14 @@ def test_page_must_be_a_dashboard_path(client, world, agent_on, page):
 
 def test_unrecognised_request_offers_the_page_summary_first(client, world, agent_on):
     act_as(client, world.a.manager)
-    reply = ask(client, "hello there", page="/dashboard/receipts")
+    reply = ask(client, "sdfghjk qwerty", page="/dashboard/receipts")
     payload = reply["answer"]["payload"]
-    assert payload["status"] == "needs_info"
+    assert payload["status"] == "needs_info" and payload["intent"]["category"] == "CLARIFICATION"
     assert payload["choices"][0] == {"label": "What needs attention here", "text": "What needs attention on this screen?"}
+    # A greeting is a greeting (5 Dec 2026): no menu of jobs.
+    hello = ask(client, "hello there", page="/dashboard/receipts")["answer"]
+    assert hello["payload"]["status"] == "answered" and hello["payload"]["choices"] == []
+    assert hello["content"].startswith("Hello") and "kitchen operations" in hello["content"]
 
 
 def test_status_reports_the_attention_job_per_user(client, db, world, agent_on):

@@ -33,6 +33,7 @@ from app.api.dependencies import require_permission, user_has_permission
 from app.api.routes.master_data import get_unit_conversion_factor, record_audit
 from app.core.clock import campus_today, utc_iso
 from app.db.session import get_db
+from app.services.operations import sync_after_change
 from app.models.audit_log import AuditLog
 from app.models.campus import Campus
 from app.models.master_data import Category, Item, Supplier, Unit
@@ -94,6 +95,9 @@ class OrderLineInput(BaseModel):
     quantity: Decimal = Field(gt=0, max_digits=18, decimal_places=3)
     unit_id: int = Field(gt=0)
     remarks: str | None = Field(default=None, max_length=500)
+    # M9 (5 Dec 2026): the expected price per unit (optional estimate; the
+    # supplier bill remains the cost of record).
+    unit_rate: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=4)
 
     @field_validator("remarks")
     @classmethod
@@ -185,6 +189,7 @@ def prepare_order(db: Session, user: User, payload: OrderInput) -> list[dict]:
             "quantity": quantity(line.quantity),
             "unit_id": unit.id,
             "remarks": line.remarks,
+            "unit_rate": line.unit_rate,
         })
     return prepared
 
@@ -221,7 +226,27 @@ def order_lines(db: Session, order: PurchaseOrder) -> list[PurchaseOrderItem]:
 
 def line_snapshot(lines) -> list[dict]:
     return [{"item_id": line.item_id, "quantity": quantity_text(line.quantity),
-             "unit_id": line.unit_id} for line in lines]
+             "unit_id": line.unit_id,
+             **({"unit_rate": format(Decimal(str(line.unit_rate)), "f")} if line.unit_rate is not None else {})}
+            for line in lines]
+
+
+MONEY = Decimal("0.01")
+
+
+def line_amount(line) -> Decimal | None:
+    """Ordered quantity x expected price, or None when no price was given."""
+    if line.unit_rate is None:
+        return None
+    return (Decimal(str(line.quantity)) * Decimal(str(line.unit_rate))).quantize(MONEY, rounding=ROUND_HALF_UP)
+
+
+def estimated_total(lines) -> str | None:
+    """The order's estimated value: the sum of priced lines, or None when no
+    line has a price (never a partial figure presented as complete)."""
+    amounts = [line_amount(line) for line in lines]
+    priced = [a for a in amounts if a is not None]
+    return format(sum(priced, Decimal("0.00")), "f") if priced else None
 
 
 # ============================================================
@@ -363,6 +388,44 @@ def linked_bills(db: Session, order: PurchaseOrder) -> list[Purchase]:
     ).order_by(Purchase.purchase_date, Purchase.id).all()
 
 
+def order_tracking(db: Session, order: PurchaseOrder, bills: list[Purchase], receiving: str) -> dict:
+    """Where the order stands (owner request 5 Dec 2026): placed -> delivered
+    -> billed -> paid, plus the open tracking task, if any. Payment is given
+    as a state and the nearest due date, not as amounts."""
+    from app.models.purchases import SupplierPayment
+    from app.models.tasks import StaffTask
+
+    paid = dict(db.query(SupplierPayment.purchase_id, func.sum(SupplierPayment.amount))
+                .filter(SupplierPayment.campus_id == order.campus_id,
+                        SupplierPayment.purchase_id.in_([b.id for b in bills] or [0]))
+                .group_by(SupplierPayment.purchase_id).all())
+    owed = [b for b in bills if Decimal(str(b.grand_total or 0)) > Decimal(str(paid.get(b.id) or 0))]
+    if not bills:
+        payment = "NOT_BILLED"
+    elif not owed:
+        payment = "PAID"
+    elif any(paid.get(b.id) for b in bills):
+        payment = "PARTLY_PAID"
+    else:
+        payment = "UNPAID"
+    dues = sorted(b.due_date for b in owed if b.due_date)
+    keys = [f"delivery:po:{order.id}"] + [f"payment:bill:{b.id}" for b in bills]
+    task = (db.query(StaffTask, User.full_name).outerjoin(User, User.id == StaffTask.assigned_to)
+            .filter(StaffTask.campus_id == order.campus_id, StaffTask.source == "SYSTEM",
+                    StaffTask.issue_key.in_(keys), StaffTask.status.in_(["OPEN", "IN_PROGRESS"]))
+            .order_by(StaffTask.id.desc()).first())
+    return {
+        "placed": order.status != "DRAFT" and order.placed_at is not None,
+        "receiving": receiving,
+        "billed": bool(bills),
+        "payment": payment,
+        "next_due_date": dues[0].isoformat() if dues else None,
+        "task": ({"id": task[0].id, "title": task[0].title, "status": task[0].status,
+                  "due_date": task[0].due_date.isoformat() if task[0].due_date else None,
+                  "assigned_to": task[1]} if task else None),
+    }
+
+
 def allowed_actions(order: PurchaseOrder, bill_count: int) -> dict:
     def can(action):
         return order.status in PURCHASE_ORDER_TRANSITIONS[action][0]
@@ -398,6 +461,8 @@ def serialize_order(db: Session, user: User, order: PurchaseOrder, detail: bool 
         "remarks": order.remarks,
         "line_count": len(lines),
         "bill_count": len(bills),
+        "estimated_total": estimated_total(lines),
+        "priced_line_count": sum(1 for line in lines if line.unit_rate is not None),
         "receiving_state": receiving_state(lines, progress),
         "over_billed": any(progress[l.id]["over_billed"] > 0 for l in lines),
         "created_by": order.created_by,
@@ -439,6 +504,8 @@ def serialize_order(db: Session, user: User, order: PurchaseOrder, detail: bool 
             "unit_id": line.unit_id,
             "unit_symbol": unit_symbol,
             "remarks": line.remarks,
+            "unit_rate": format(Decimal(str(line.unit_rate)), "f") if line.unit_rate is not None else None,
+            "line_total": format(line_amount(line), "f") if line.unit_rate is not None else None,
             "ordered_quantity": quantity_text(entry["ordered"]),
             "billed_quantity": quantity_text(entry["billed"]),
             "received_quantity": quantity_text(entry["received"]),
@@ -459,6 +526,7 @@ def serialize_order(db: Session, user: User, order: PurchaseOrder, detail: bool 
          "purchase_date": bill.purchase_date.isoformat()}
         for bill in bills
     ]
+    result["tracking"] = order_tracking(db, order, bills, result["receiving_state"])
     history = (
         db.query(AuditLog, User.full_name)
         .outerjoin(User, User.id == AuditLog.user_id)
@@ -522,6 +590,12 @@ def list_orders(
                         .group_by(PurchaseOrder.status)):
         status_counts[name] = count
 
+    # Receiving progress of placed orders, for the summary cards.
+    receiving_counts = {"NOT_RECEIVED": 0, "PARTLY_RECEIVED": 0, "RECEIVED": 0}
+    for order, _name in query.filter(PurchaseOrder.status == "PLACED").all():
+        lines = order_lines(db, order)
+        receiving_counts[receiving_state(lines, progress_for(db, user, lines))] += 1
+
     if status_filter is not None:
         query = query.filter(PurchaseOrder.status == status_filter)
     total = query.count()
@@ -530,6 +604,7 @@ def list_orders(
     return {
         "items": [serialize_order(db, user, order, supplier_name=name) for order, name in rows],
         "status_counts": status_counts,
+        "receiving_counts": receiving_counts,
         **page_meta(total, page, page_size),
     }
 
@@ -715,6 +790,7 @@ def place_order(
     record_audit(db, user, "PLACE", "PURCHASE_ORDER", order.id, {
         "order_number": order.order_number, "lines": line_snapshot(lines)})
     db.commit()
+    sync_after_change(db, user.campus_id)  # system tasks (M8)
     db.refresh(order)
     return serialize_order(db, user, order, detail=True)
 
@@ -741,6 +817,7 @@ def close_order(
                             for line in lines},
     })
     db.commit()
+    sync_after_change(db, user.campus_id)  # system tasks (M8)
     db.refresh(order)
     return serialize_order(db, user, order, detail=True)
 
@@ -765,5 +842,6 @@ def cancel_order(
     record_audit(db, user, "CANCEL", "PURCHASE_ORDER", order.id, {
         "order_number": order.order_number, "reason": payload.reason})
     db.commit()
+    sync_after_change(db, user.campus_id)  # system tasks (M8)
     db.refresh(order)
     return serialize_order(db, user, order, detail=True)

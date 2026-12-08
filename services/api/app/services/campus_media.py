@@ -119,3 +119,36 @@ def media_info(db, campus_id: int) -> dict:
     logo, photo = db.query(Campus.logo_key, Campus.photo_key).filter(Campus.id == campus_id).one()
     version = lambda key: key.rsplit("-", 1)[-1].split(".")[0][:12] if key else None  # noqa: E731
     return {"logo": version(logo), "photo": version(photo), "available": True}
+
+
+# ---------- organisation logo and cover photo (migration b8e2d4f6a1c3) ----------
+
+ORG_MEDIA_NOT_MIGRATED = ("Organisation logos and cover photos need migration b8e2d4f6a1c3, which is awaiting "
+                          "authorization.")
+_org_ready = False
+
+
+def new_org_key(organization_id: int, kind: Kind) -> str:
+    return f"organization-{organization_id}/branding/{kind.name}-{secrets.token_hex(16)}.{kind.extension}"
+
+
+def org_media_ready(db) -> bool:
+    """True once the organisation media columns exist; before that,
+    organisations simply have no logo or cover photo."""
+    global _org_ready
+    if not _org_ready:
+        from sqlalchemy import inspect
+
+        _org_ready = any(c["name"] == "logo_key" for c in inspect(db.get_bind()).get_columns("organizations"))
+    return _org_ready
+
+
+def org_media_info(db, organization_id: int) -> dict:
+    if not org_media_ready(db):
+        return {"logo": None, "photo": None, "available": False}
+    from app.models.organization import Organization
+
+    logo, photo = (db.query(Organization.logo_key, Organization.photo_key)
+                   .filter(Organization.id == organization_id).one())
+    version = lambda key: key.rsplit("-", 1)[-1].split(".")[0][:12] if key else None  # noqa: E731
+    return {"logo": version(logo), "photo": version(photo), "available": True}

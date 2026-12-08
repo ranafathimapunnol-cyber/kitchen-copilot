@@ -1,437 +1,418 @@
 "use client";
 
-import type { ElementType, ReactNode } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import {
-  AlertTriangle,
-  ArrowRight,
-  ArrowUpRight,
-  BarChart3,
-  Bot,
-  CalendarRange,
-  ChartColumn,
-  ClipboardCheck,
-  CookingPot,
-  FileText,
-  History,
-  LayoutDashboard,
-  PackageCheck,
-  RefreshCw,
-  Soup,
-  Sparkles,
-  Users,
-  UtensilsCrossed,
-  Wallet,
-  Warehouse,
+  AlertTriangle, BellRing, CalendarClock, ChefHat, ClipboardList, CookingPot, IndianRupee, ListTodo, LockKeyhole,
+  PackageX, RefreshCw, ShieldCheck, ShoppingCart, Trash2, Users, Wallet,
 } from "lucide-react";
 
+import { api } from "@/lib/api/client";
 import { canAccessPath } from "@/lib/auth/permissions";
-import { attentionItems, canReadDashboard, percentText } from "@/lib/dashboard";
-import { errorMessage, formatDateTime, formatDay, formatRupees } from "@/lib/payments";
-import { plainQuantity } from "@/lib/stockMath";
-import { useOverview } from "@/lib/useOverview";
+import {
+  MEAL_NAMES, OPERATIONS_API, SEVERITY_LABEL, SEVERITY_TONE, count, inr, periodDates, type DashboardAnalytics,
+  type DashboardData, type DashboardOverview,
+} from "@/lib/operationsData";
+import { previousLabel } from "@/lib/dashboardCharts";
+import { errorMessage, formatDay } from "@/lib/payments";
+import { DASHBOARD_PERIODS, type PeriodValue } from "@/lib/simple";
 import { useAuthorization } from "@/components/layout/AuthorizationContext";
 import { useCurrentUser } from "@/components/layout/CurrentUser";
-import AreaChart from "@/components/charts/AreaChart";
-import BarList from "@/components/charts/BarList";
-import { SERIES } from "@/components/charts/tokens";
-import Badge, { StatusBadge, humanize } from "@/components/ui/Badge";
-import Button from "@/components/ui/Button";
-import { Card, CardHeader } from "@/components/ui/Card";
-import StatCard from "@/components/ui/StatCard";
+import {
+  Dot, Kpi, ListPanel, Panel, Row, SectionTitle, StatusRow, TablePanel, type May,
+} from "@/components/dashboard/Blocks";
+import {
+  BillsStatus, ConsumptionByMeal, ConsumptionTrend, ConsumptionVsWaste, HeadcountTrend, InventoryStatus, InventoryValue,
+  MenuCoverage, OrderStatus, PlannedVsActual, SpendBreakdown, SpendTrend, StockByCategory, TaskCompletions, TaskProgress,
+  TopDishes, TopIngredients, WasteBreakdown, WasteTrend,
+} from "@/components/dashboard/DashboardCharts";
+import PeriodFilter from "@/components/simple/PeriodFilter";
+import Badge from "@/components/ui/Badge";
+import IconButton from "@/components/ui/IconButton";
 import { EmptyState, ErrorState, Skeleton } from "@/components/ui/States";
 import { cn } from "@/components/ui/cn";
 
-const SHORTCUTS: { label: string; href: string; icon: ElementType }[] = [
-  { label: "Record a meal", href: "/dashboard/meals/new", icon: UtensilsCrossed },
-  { label: "New kitchen issue", href: "/dashboard/kitchen-issues/new", icon: CookingPot },
-  { label: "Record stock count", href: "/dashboard/stock-counts/new", icon: ClipboardCheck },
-  { label: "Stock balances", href: "/dashboard/stock", icon: Warehouse },
-  { label: "New meal plan", href: "/dashboard/meal-plans/new", icon: CalendarRange },
-  { label: "Outsourced food", href: "/dashboard/outsourced-food", icon: Soup },
-  { label: "New supplier bill", href: "/dashboard/supplier-bills/new", icon: FileText },
-  { label: "Goods receipt", href: "/dashboard/receipts/new", icon: PackageCheck },
-  { label: "Spending analysis", href: "/dashboard/analytics", icon: ChartColumn },
-  { label: "Reports", href: "/dashboard/reports", icon: BarChart3 },
-];
-
-function Panel({ title, subtitle, icon: Icon, href, linkLabel, children, className }: {
-  title: string; subtitle?: string; icon: ElementType; href?: string; linkLabel?: string; children: ReactNode; className?: string;
-}) {
-  return (
-    <Card className={cn("flex min-w-0 flex-col", className)}>
-      <div className="flex items-start justify-between gap-3 border-b border-slate-100 px-5 py-4 sm:px-6">
-        <div className="flex min-w-0 items-center gap-3">
-          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-brand-50 text-brand-600">
-            <Icon size={16} aria-hidden />
-          </span>
-          <div className="min-w-0">
-            <h2 className="truncate text-[15px] font-semibold text-slate-900">{title}</h2>
-            {subtitle && <p className="mt-0.5 line-clamp-2 text-xs text-slate-500">{subtitle}</p>}
-          </div>
-        </div>
-        {href && (
-          <Link href={href} aria-label={`${linkLabel ?? "Open"}: ${title}`} className="group mt-1 inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[13px] font-medium text-brand-700 transition-colors hover:bg-brand-50">
-            <span className="hidden sm:inline">{linkLabel ?? "Open"}</span> <ArrowRight size={14} aria-hidden className="transition-transform group-hover:translate-x-0.5" />
-          </Link>
-        )}
-      </div>
-      <div className="flex-1 px-5 pt-2 pb-5 sm:px-6">{children}</div>
-    </Card>
-  );
-}
-
-function Row({ children, href }: { children: ReactNode; href?: string }) {
-  const body = <div className="flex items-center justify-between gap-3 px-2 py-2.5 text-sm">{children}</div>;
-  return (
-    <li className="border-b border-slate-100 last:border-0">
-      {href ? <Link href={href} className="-mx-2 block rounded-lg transition-colors hover:bg-brand-50/50">{body}</Link> : body}
-    </li>
-  );
-}
-
-function Empty({ children }: { children: ReactNode }) {
-  return <p className="py-4 text-sm text-slate-500">{children}</p>;
-}
-
-function Shortcuts({ items }: { items: typeof SHORTCUTS }) {
-  return (
-    <ul className="grid grid-cols-1 gap-2.5 p-5 min-[420px]:grid-cols-2 sm:grid-cols-3 sm:p-6 lg:grid-cols-5" data-shortcuts>
-      {items.map((s) => (
-        <li key={s.href}>
-          <Link href={s.href} className="group flex h-full items-center gap-3 rounded-xl border border-slate-200/80 bg-white px-3.5 py-3 text-sm font-medium text-slate-700 transition-[border-color,background-color,box-shadow] duration-200 hover:border-brand-200 hover:bg-brand-50/50 hover:shadow-xs">
-            <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-sand/50 text-brand-700 transition-colors group-hover:bg-brand-100">
-              <s.icon size={16} aria-hidden />
-            </span>
-            <span className="min-w-0">{s.label}</span>
-          </Link>
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-function greeting(): string {
+const noSubscribe = () => () => {};
+const formatToday = () =>
+  new Intl.DateTimeFormat("en-IN", { weekday: "long", day: "numeric", month: "long", year: "numeric" }).format(new Date());
+const greeting = () => {
   const hour = new Date().getHours();
   return hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
-}
+};
 
+/** Shown under Stock watch, so the Alerts list holds everything else. */
+const STOCK_TYPES: string[] = ["LOW_STOCK", "EXPIRING", "EXPIRED"];
+
+/**
+ * The kitchen analytics dashboard (owner request 7 Dec 2026, second pass):
+ * headline figures with real previous-period comparisons, then headcount and
+ * spend, inventory and purchases, consumption and waste, menu and meals,
+ * tasks and operations, what needs attention, and the latest records. Every
+ * figure comes from GET /api/operations/dashboard for the chosen period; the
+ * API leaves out any module the viewer may not read, and so does the page.
+ */
 export default function DashboardPage() {
-  const { role, permissions } = useAuthorization();
+  const todayText = useSyncExternalStore(noSubscribe, formatToday, () => "");
+  const hello = useSyncExternalStore(noSubscribe, greeting, () => "Welcome");
   const user = useCurrentUser();
-  const allowed = canReadDashboard(role, permissions);
-  const { data, error: loadError, loading, reload } = useOverview(allowed);
-  const error = loadError ? errorMessage(loadError, "Unable to load the dashboard.") : "";
-  const firstName = user?.full_name?.trim().split(/\s+/)[0];
-  const canCopilot = canAccessPath(role, "/dashboard/copilot", permissions);
-  const today = new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+  const { role, permissions } = useAuthorization();
+  const [period, setPeriod] = useState<PeriodValue>({ period: "last_30_days", date_from: "", date_to: "" });
+  const [data, setData] = useState<DashboardData | null>(null);
+  const [error, setError] = useState("");
+  // A role without dashboard figures gets a permission notice, not an error.
+  const [denied, setDenied] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [reloadKey, setReloadKey] = useState(0);
+  const dates = periodDates(period);
+  const query = dates ? `?date_from=${dates.date_from}&date_to=${dates.date_to}` : null;
+  const may: May = (href) => canAccessPath(role, href.split("?")[0], permissions);
 
-  const header = (
-    <section className="relative overflow-hidden rounded-[1.4rem] border border-slate-200/70 bg-gradient-to-br from-white via-white to-brand-50 px-5 py-6 shadow-card sm:px-8 sm:py-7">
-      <div aria-hidden className="pointer-events-none absolute -top-24 -right-16 h-64 w-64 rounded-full bg-sand/60 blur-3xl" />
-      <div className="relative flex flex-col gap-5 sm:flex-row sm:items-end sm:justify-between">
-        <div className="min-w-0">
-          <p className="text-[11px] font-semibold tracking-[0.14em] text-brand-700 uppercase">{today}</p>
-          <h1 className="font-display mt-2 text-[1.9rem] leading-tight font-medium text-slate-900 sm:text-[2.35rem]">
-            {greeting()}{firstName ? `, ${firstName}` : ""}
-          </h1>
-          <p className="mt-1.5 max-w-xl text-sm leading-relaxed text-slate-500">
-            {allowed
-              ? "Today's meals, stock, planning, outsourced food and spending for your campus."
-              : "Your account has no dashboard figures assigned. Use the menu or the shortcuts below."}
-          </p>
-          {data && (
-            <div className="mt-4 flex flex-wrap gap-2">
-              <Badge tone="brand">{humanize(data.role)}</Badge>
-              {data.campus_name && <Badge>{data.campus_name}</Badge>}
-            </div>
-          )}
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {allowed && (
-            <Button variant="secondary" icon={<RefreshCw size={15} aria-hidden />} loading={loading} onClick={reload}>Refresh</Button>
-          )}
-          {canCopilot && (
-            <Link href="/dashboard/copilot" className="inline-flex h-10 items-center gap-2 rounded-[10px] bg-slate-900 px-4 text-sm font-medium text-white shadow-sm transition-colors hover:bg-slate-800">
-              <Sparkles size={15} aria-hidden className="text-brand-200" /> Ask Copilot
-            </Link>
-          )}
-        </div>
-      </div>
-    </section>
-  );
+  useEffect(() => {
+    if (!query) return;
+    let active = true;
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- show the loading state for the new period
+    setLoading(true);
+    api.get<DashboardData>(`${OPERATIONS_API}/dashboard${query}`)
+      .then((r) => { if (active) { setData(r); setError(""); setDenied(false); } })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setDenied((err as { status?: number })?.status === 403);
+        setError(errorMessage(err, "Unable to load the dashboard."));
+      })
+      .finally(() => active && setLoading(false));
+    return () => { active = false; };
+  }, [query, reloadKey]);
 
-  if (!allowed && role) {
-    const mine = SHORTCUTS.filter((s) => canAccessPath(role, s.href, permissions));
-    return (
-      <div className="space-y-6 pb-6">
-        {header}
-        <Card data-dashboard-welcome>
-          <CardHeader title="Your shortcuts" icon={ArrowUpRight} iconTone="brand" />
-          {mine.length === 0 ? (
-            <EmptyState icon={LayoutDashboard} title="Nothing to show yet"
-              description="Your account has no modules assigned yet. An Admin can assign the modules you work with." />
-          ) : <Shortcuts items={mine} />}
-        </Card>
-      </div>
-    );
-  }
-
-  if (error && !data) return <div className="space-y-6 pb-6">{header}<Card><ErrorState title="Couldn't load the dashboard" message={error} onRetry={reload} /></Card></div>;
-  if (!data) return (
-    <div className="space-y-6 pb-6">{header}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">{[0, 1, 2, 3].map((i) => <Skeleton key={i} className="h-36 rounded-2xl" />)}</div>
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-3"><Skeleton className="h-80 rounded-2xl xl:col-span-2" /><Skeleton className="h-80 rounded-2xl" /></div>
-    </div>
-  );
-
-  const { headcount, stock, meals, planning, outsourced, spending, payments } = data;
-  const shortcuts = SHORTCUTS.filter((s) => canAccessPath(role, s.href, permissions));
-  // Low stock has its own panel here; the list keeps the rest.
-  const attention = attentionItems(data).filter((a) => a.href !== "/dashboard/stock" && canAccessPath(role, a.href, permissions));
-  const noSections = !headcount && !stock && !meals && !planning && !outsourced && !spending && !payments;
+  const first = user?.full_name?.split(" ")[0];
+  const reload = () => setReloadKey((n) => n + 1);
 
   return (
-    <div className="space-y-6 pb-6" data-dashboard>
-      {header}
-      {error && <p className="text-sm text-red-700">{error}</p>}
+    <div className="space-y-6 pb-8" data-dashboard>
+      <header className="flex flex-col gap-4 border-b border-slate-200/70 pb-5">
+        <div className="min-w-0">
+          <p className="text-xs font-semibold tracking-[0.12em] text-brand-700 uppercase">Kitchen overview</p>
+          <h1 className="mt-1 text-[26px] leading-tight font-semibold tracking-tight text-slate-900">
+            {hello}{first ? `, ${first}` : ""}
+          </h1>
+          <p className="mt-1 text-[13px] text-slate-500">
+            {todayText}{data ? ` · figures for ${formatDay(data.period.date_from)} – ${formatDay(data.period.date_to)}` : ""}
+          </p>
+        </div>
+        {!denied && <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+          <PeriodFilter value={period} onChange={setPeriod} options={DASHBOARD_PERIODS} />
+          <IconButton label="Refresh" className="border border-slate-200/80 bg-white shadow-xs"
+            icon={<RefreshCw size={15} aria-hidden className={cn(loading && data && "animate-spin")} />} onClick={reload} />
+        </div>}
+      </header>
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        {headcount && (
-          <StatCard label="Today's headcount" icon={Users} accent={SERIES.coffee}
-            value={headcount.today === null ? "—" : headcount.today.toLocaleString("en-IN")}
-            description={headcount.today === null ? "No meal recorded today"
-              : headcount.today_basis === "actual" ? "People served at the largest meal" : "Expected at the largest meal"}
-            trend={headcount.trend.map((t) => t.count ?? 0)} />
-        )}
-        {stock && (
-          <StatCard label="Below minimum stock" icon={Warehouse} accent={SERIES.dusk}
-            value={String(stock.below_minimum)} description={`${stock.out_of_stock} of ${stock.items_tracked} items at zero`} />
-        )}
-        {spending && (
-          <StatCard label="Purchases this month" icon={Wallet} accent={SERIES.coffee} value={formatRupees(spending.current)}
-            description={`${percentText(spending.change_percent)} vs ${formatDay(spending.periods.previous.date_from)} – ${formatDay(spending.periods.previous.date_to)}`} />
-        )}
-        {payments && (
-          <StatCard label="Outstanding payables" icon={FileText} accent={SERIES.dusk} value={formatRupees(payments.outstanding)}
-            description={`${payments.open_bill_count} open bills · ${payments.suppliers_owed} suppliers`} />
-        )}
-        {!spending && meals && (
-          <StatCard label="Open meal records" icon={UtensilsCrossed} value={String(meals.open_count)}
-            description={`${meals.awaiting_close_count} from earlier days`} />
-        )}
-        {!payments && outsourced && (
-          <StatCard label="Outsourced orders (±2 days)" icon={Soup} accent={SERIES.dusk} value={String(outsourced.orders.length)}
-            description={`${outsourced.draft_deliveries} deliveries to confirm`} />
-        )}
-      </div>
+      {denied && !data ? (
+        <EmptyState icon={LockKeyhole} title="No dashboard figures for your role"
+          description="Your account has not been given access to the kitchen's figures. Ask your campus admin if you need them."
+          action={may("/dashboard/tasks") ? <Link href="/dashboard/tasks" className="text-sm font-medium text-brand-700 hover:underline">Open my tasks</Link> : undefined} />
+      ) : error && !data ? <ErrorState message={error} onRetry={reload} /> : !data ? <Loading /> : (
+        <div className={cn("space-y-6 transition-opacity", loading && "opacity-60")} aria-busy={loading}>
+          {error && <p className="text-sm text-red-700">{error} Showing the last loaded figures.</p>}
+          <Body data={data} may={may} />
+        </div>
+      )}
+    </div>
+  );
+}
 
-      {attention.length > 0 && (
-        <Card className="border-amber-200/80 bg-gradient-to-br from-amber-50/80 to-white" data-attention>
-          <CardHeader title="Needs attention" subtitle="Work waiting for someone on this campus" icon={AlertTriangle} className="border-amber-100" />
-          <ul className="grid grid-cols-1 gap-2.5 px-5 pt-1 pb-5 sm:grid-cols-2 sm:px-6 xl:grid-cols-3">
-            {attention.map((a) => (
-              <li key={a.label}>
-                <Link href={a.href} className="group flex h-full items-center justify-between gap-3 rounded-xl border border-amber-200/70 bg-white px-3.5 py-2.5 text-sm text-slate-700 transition-colors hover:border-amber-300 hover:bg-amber-50/60">
-                  <span>{a.label}</span><Badge tone="warning">{a.count}</Badge>
-                </Link>
-              </li>
-            ))}
+function Loading() {
+  return (
+    <div className="space-y-6" aria-label="Loading the dashboard">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5">{Array.from({ length: 10 }, (_, i) => <Skeleton key={i} className="h-28 rounded-2xl" />)}</div>
+      <div className="grid gap-4 xl:grid-cols-2"><Skeleton className="h-80 rounded-2xl" /><Skeleton className="h-80 rounded-2xl" /></div>
+      <div className="grid gap-4 lg:grid-cols-3">{Array.from({ length: 3 }, (_, i) => <Skeleton key={i} className="h-64 rounded-2xl" />)}</div>
+    </div>
+  );
+}
+
+function Body({ data, may }: { data: DashboardData; may: May }) {
+  const k = data.kpis;
+  const c = data.charts;
+  const l = data.lists;
+  const o: DashboardOverview = data.overview ?? {};
+  const a: DashboardAnalytics = data.analytics ?? { previous_period: data.period };
+  const inv = l.inventory_status;
+  const criticalAlerts = (o.alerts?.by_severity.CRITICAL ?? 0) + (o.alerts?.by_severity.HIGH ?? 0);
+  const openOrders = o.purchase_orders ? (o.purchase_orders.counts.placed ?? 0) + (o.purchase_orders.counts.draft ?? 0) : 0;
+  const lateOrders = o.purchase_orders?.open.filter((p) => p.late).length ?? 0;
+  const unpaid = a.bill_status ? a.bill_status.unpaid + a.bill_status.partly_paid : null;
+  const vs = previousLabel(a.previous_period.date_from, a.previous_period.date_to);
+
+  return (
+    <>
+      {/* 1. Headline figures; a comparison only where the previous period has data */}
+      <section aria-label="Key figures" className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5" data-kpis>
+        {k.today_headcount !== undefined && (
+          <Kpi label="Headcount today" value={count(k.today_headcount)} icon={Users} href="/dashboard/headcount" may={may}
+            change={a.headcount?.total_change} note={a.headcount ? `${count(a.headcount.total)} served in the period` : "People served across all meals"} />
+        )}
+        {k.stock_value !== undefined && (
+          <Kpi label="Inventory value" value={inr(k.stock_value)} icon={IndianRupee} href="/dashboard/items" may={may}
+            note={`${count(k.total_items ?? 0)} active items${k.unvalued_items ? ` · ${k.unvalued_items} without a cost` : ""}`} />
+        )}
+        {c.purchases && (
+          <Kpi label="Total purchases" value={inr(c.purchases.total)} icon={ShoppingCart} href="/dashboard/purchases" may={may}
+            change={a.purchase_change} note={`${count(c.purchases.bills)} bill${c.purchases.bills === 1 ? "" : "s"} · vs ${vs}`} />
+        )}
+        {a.consumption && (
+          <Kpi label="Food consumption" value={`${count(a.consumption.records)}`} icon={CookingPot} href="/dashboard/consumption" may={may}
+            change={a.consumption.records_change} note={c.consumption ? `records · ${inr(c.consumption.total)} of stock used` : "records in the period"} />
+        )}
+        {a.waste && (
+          <Kpi label="Food waste" value={inr(a.waste.cost)} icon={Trash2} href="/dashboard/waste" may={may} better="down" tone="red"
+            change={a.waste.cost_change} health={a.waste.entries ? "warning" : "good"}
+            note={`${count(a.waste.entries)} entr${a.waste.entries === 1 ? "y" : "ies"} in the period`} />
+        )}
+        {o.purchase_orders && (
+          <Kpi label="Pending purchase orders" value={count(openOrders)} icon={ClipboardList} href="/dashboard/purchase-orders" may={may}
+            tone="slate" health={lateOrders ? "warning" : "neutral"}
+            note={lateOrders ? `${count(lateOrders)} late` : `${count(o.purchase_orders.counts.draft ?? 0)} draft · ${count(o.purchase_orders.counts.placed ?? 0)} placed`} />
+        )}
+        <Kpi label="Pending tasks" value={count(k.pending_tasks)} icon={ListTodo} href="/dashboard/tasks" may={may} tone="slate"
+          note={c.tasks?.overdue ? `${count(c.tasks.overdue)} overdue` : "None overdue"} health={c.tasks?.overdue ? "critical" : "good"} />
+        {k.low_stock_items !== undefined && (
+          <Kpi label="Low-stock items" value={count(k.low_stock_items)} icon={PackageX} href="/dashboard/items" may={may} tone="amber"
+            health={k.low_stock_items ? "warning" : "good"} note={inv ? `${count(inv.out)} out of stock` : "Below their minimum"} />
+        )}
+        {k.expiring_items !== undefined && (
+          <Kpi label="Expiring & expired" value={count(k.expiring_items)} icon={CalendarClock} href="/dashboard/alerts?view=detected&type=EXPIRING" may={may}
+            tone="red" health={k.expired_items ? "critical" : k.expiring_items ? "warning" : "good"}
+            note={`${count(k.expired_items ?? 0)} expired · ${count((k.expiring_items ?? 0) - (k.expired_items ?? 0))} expiring soon`} />
+        )}
+        {o.bills && (
+          <Kpi label="Pending bills" value={inr(o.bills.outstanding)} icon={Wallet} href="/dashboard/supplier-balances" may={may} tone="amber"
+            health={Number(o.bills.outstanding) > 0 ? "warning" : "good"}
+            note={unpaid === null ? "Owed to suppliers" : `${count(unpaid)} bill${unpaid === 1 ? "" : "s"} in the period not fully paid`} />
+        )}
+      </section>
+
+      {/* 2. Headcount and expenditure */}
+      {(c.headcount || c.purchases) && (
+        <section className="space-y-3">
+          <SectionTitle title="Headcount and expenditure" description="How many people were served and what was spent, over the period." />
+          <div className="grid gap-4 xl:grid-cols-2">
+            <HeadcountTrend data={data} may={may} />
+            <SpendTrend data={data} may={may} />
+          </div>
+        </section>
+      )}
+
+      {/* 3. Inventory and purchases */}
+      {(inv || c.purchases || o.purchase_orders) && (
+        <section className="space-y-3">
+          <SectionTitle title="Inventory and purchases" description="Stock as it stands today, its value over time, and where purchase money went." />
+          <div className="grid gap-4 lg:grid-cols-2 xl:grid-cols-3">
+            <InventoryStatus data={data} may={may} />
+            {a.stock_by_category && <div className="min-w-0 xl:col-span-2"><StockByCategory analytics={a} may={may} /></div>}
+            {c.stock && <div className="min-w-0 xl:col-span-2"><InventoryValue data={data} may={may} /></div>}
+            <OrderStatus overview={o} may={may} />
+            {c.purchases && <div className="min-w-0 lg:col-span-2 xl:col-span-3"><SpendBreakdown data={data} may={may} /></div>}
+          </div>
+        </section>
+      )}
+
+      {/* 4. Consumption and food waste */}
+      {(a.consumption || a.waste) && (
+        <section className="space-y-3">
+          <SectionTitle title="Consumption and food waste" description="What the kitchen used, what was thrown away, and why." />
+          <div className="grid gap-4 lg:grid-cols-2">
+            <ConsumptionTrend data={data} may={may} />
+            <WasteTrend data={data} may={may} />
+            <ConsumptionByMeal analytics={a} may={may} />
+            <WasteBreakdown data={data} may={may} />
+            <TopIngredients data={data} may={may} />
+            <ConsumptionVsWaste data={data} may={may} />
+          </div>
+        </section>
+      )}
+
+      {/* 5. Menu and meal insights */}
+      {(a.menu || a.headcount || o.menu_today || o.headcount_today) && (
+        <section className="space-y-3">
+          <SectionTitle title="Menu and meals" description="How well meals were planned, what was served most, and today's kitchen." />
+          <div className="grid gap-4 lg:grid-cols-2 xl:grid-cols-4">
+            <MenuCoverage analytics={a} may={may} />
+            <TopDishes analytics={a} may={may} />
+            <PlannedVsActual analytics={a} may={may} />
+            <TodayPanel overview={o} may={may} />
+          </div>
+        </section>
+      )}
+
+      {/* 6. Tasks and operational status */}
+      <section className="space-y-3">
+        <SectionTitle title="Tasks and operations" description="Work in progress, money owed to suppliers, alerts and hygiene." />
+        <div className="grid gap-4 lg:grid-cols-2 xl:grid-cols-3">
+          <TaskProgress data={data} may={may} />
+          <TaskCompletions analytics={a} may={may} />
+          <BillsStatus data={data} may={may} />
+        </div>
+        <Panel title="Operations status" subtitle="Every module at a glance. Select a row to open it." flush>
+          <ul className="divide-y divide-slate-100" data-status-board>
+            {inv && (
+              <StatusRow icon={PackageX} label="Inventory" href="/dashboard/items" may={may}
+                health={inv.out > 0 ? "critical" : inv.low > 0 ? "warning" : "good"}
+                value={`${count(inv.in_stock)} in stock`} detail={`${count(inv.low)} low · ${count(inv.out)} out of stock of ${count(inv.total)}`} />
+            )}
+            {inv && (
+              <StatusRow icon={CalendarClock} label="Expiry" href="/dashboard/alerts?view=detected&type=EXPIRING" may={may}
+                health={inv.expired > 0 ? "critical" : inv.expiring > 0 ? "warning" : "good"}
+                value={inv.expired ? `${count(inv.expired)} expired` : `${count(inv.expiring)} expiring`}
+                detail={inv.expired ? `${count(inv.expiring)} more expiring soon` : "Within their expiry window"} />
+            )}
+            {o.purchase_orders && (
+              <StatusRow icon={ClipboardList} label="Purchase orders" href="/dashboard/purchase-orders" may={may}
+                health={lateOrders ? "warning" : "good"} value={`${count(openOrders)} open`}
+                detail={`${count(o.purchase_orders.counts.placed ?? 0)} placed · ${count(o.purchase_orders.counts.draft ?? 0)} draft · ${count(k.overdue_deliveries ?? 0)} overdue deliveries`} />
+            )}
+            {o.bills && (
+              <StatusRow icon={Wallet} label="Bills and payments" href="/dashboard/supplier-balances" may={may}
+                health={Number(o.bills.outstanding) > 0 ? "warning" : "good"} value={`${inr(o.bills.outstanding)} owed`}
+                detail={`${inr(o.bills.billed_period)} billed · ${inr(o.bills.paid_period)} paid in the period`} />
+            )}
+            {o.consumption && (
+              <StatusRow icon={CookingPot} label="Consumption" href="/dashboard/consumption" may={may} health="neutral"
+                value={`${count(o.consumption.records_period)} records`}
+                detail={c.consumption ? `${inr(c.consumption.total)} of stock used in the period` : "In the period"} />
+            )}
+            {o.waste && (
+              <StatusRow icon={Trash2} label="Food waste" href="/dashboard/waste" may={may}
+                health={o.waste.entries > 0 ? "warning" : "good"} value={inr(o.waste.cost)}
+                detail={`${count(o.waste.entries)} entr${o.waste.entries === 1 ? "y" : "ies"} in the period`} />
+            )}
+            {o.headcount_today && (
+              <StatusRow icon={Users} label="Headcount" href="/dashboard/headcount" may={may} health="neutral"
+                value={`${count(o.headcount_today.reduce((t, m) => t + m.headcount, 0))} today`}
+                detail={o.headcount_today.map((m) => `${m.label} ${count(m.headcount)}`).join(" · ")} />
+            )}
+            <StatusRow icon={ListTodo} label="Tasks" href="/dashboard/tasks" may={may}
+              health={c.tasks?.overdue ? "critical" : k.pending_tasks ? "warning" : "good"} value={`${count(k.pending_tasks)} open`}
+              detail={c.tasks ? `${count(c.tasks.open)} not started · ${count(c.tasks.in_progress)} in progress · ${count(c.tasks.overdue)} overdue` : "Assigned to you"} />
+            {o.alerts && (
+              <StatusRow icon={BellRing} label="Alerts" href="/dashboard/alerts" may={may}
+                health={criticalAlerts ? "critical" : o.alerts.open ? "warning" : "good"} value={`${count(o.alerts.open)} unresolved`}
+                detail={`${count(criticalAlerts)} high or critical · ${count(o.alerts.detected_issues)} detected issues`} />
+            )}
+            {o.hygiene && (
+              <StatusRow icon={ShieldCheck} label="Hygiene" href="/dashboard/kitchen-staff" may={may}
+                health={o.hygiene.failed ? "critical" : o.hygiene.total ? "good" : "neutral"}
+                value={o.hygiene.total ? `${Math.round((o.hygiene.passed / o.hygiene.total) * 100)}% passed` : "No inspections"}
+                detail={`Last 30 days: ${count(o.hygiene.passed)} passed, ${count(o.hygiene.failed)} failed${o.hygiene.last_inspection ? ` · last ${formatDay(o.hygiene.last_inspection)}` : ""}`} />
+            )}
           </ul>
-        </Card>
-      )}
+        </Panel>
+      </section>
 
-      {noSections && (
-        <Card><EmptyState icon={LayoutDashboard} title="Nothing to show yet"
-          description="Your account has no dashboard sections yet. An Admin can assign the modules you work with." /></Card>
-      )}
-
-      <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-3">
-        {(headcount || meals) && (
-          <Panel className={stock ? "xl:col-span-2" : "xl:col-span-3"} title="Today's meals" subtitle="Expected and actual people per meal, from the meal records" icon={UtensilsCrossed}
-            href={canAccessPath(role, "/dashboard/meals", permissions) ? "/dashboard/meals" : undefined} linkLabel="Meals">
-            {headcount && headcount.sessions.length > 0 ? (
-              <ul data-today-meals>
-                {headcount.sessions.map((s) => (
-                  <Row key={s.meal_record_id} href={`/dashboard/meals/${s.meal_record_id}`}>
-                    <span className="font-medium text-slate-900">{s.meal_session_name}</span>
-                    <span className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1 text-slate-600">
-                      <span className="tabular-nums">{s.expected ?? "—"} expected · {s.actual ?? "—"} served</span><StatusBadge status={s.status} />
+      {/* 7. What needs attention */}
+      {(l.critical_alerts || o.low_stock || o.expiring) && (
+        <section className="space-y-3">
+          <SectionTitle title="Needs attention" description="Stock alerts and other items to act on now." />
+          <div className="grid gap-4 lg:grid-cols-2">
+            {l.critical_alerts && (
+              <ListPanel title="Alerts" icon={AlertTriangle} href="/dashboard/alerts?view=detected" may={may}
+                empty="Nothing urgent outside stock. Deliveries and other checks are clear.">
+                {l.critical_alerts.filter((x) => !(o.low_stock || o.expiring) || !STOCK_TYPES.includes(x.type)).map((x, i) => (
+                  <Row key={`${x.type}-${i}`} href={x.link} may={may}>
+                    <Badge tone={SEVERITY_TONE[x.severity]}>{SEVERITY_LABEL[x.severity]}</Badge>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[13px] font-medium text-slate-800">{x.title}</span>
+                      <span className="block truncate text-xs text-slate-500">{x.message}</span>
                     </span>
                   </Row>
                 ))}
-              </ul>
-            ) : <Empty>No meal recorded for today yet.</Empty>}
-            {headcount && headcount.tomorrow.length > 0 && (
-              <p className="mt-3 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600">
-                <span className="font-medium text-slate-700">Tomorrow:</span> {headcount.tomorrow.map((t) => `${t.meal_session_name} ${t.expected ?? "—"}`).join(" · ")} expected
-              </p>
+              </ListPanel>
             )}
-            {meals && (
-              <p className="mt-3 text-xs text-slate-500">{meals.open_count} open meal records · {meals.awaiting_close_count} from earlier days · {meals.dishes_today} dishes recorded today</p>
-            )}
-            {headcount && headcount.trend.length > 1 && (
-              <div className="mt-5">
-                <AreaChart points={headcount.trend.map((t) => ({ date: t.date, value: t.count ?? 0 }))} color={SERIES.coffee}
-                  seriesLabel="Headcount (largest meal)" formatValue={(v) => v.toLocaleString("en-IN")} />
-              </div>
-            )}
-          </Panel>
-        )}
-
-        {stock && (
-          <Panel className={headcount || meals ? "" : "xl:col-span-3"} title="Low-stock alerts" subtitle="Items furthest below their minimum" icon={Warehouse}
-            href="/dashboard/stock" linkLabel="Stock">
-            {stock.lowest.length === 0 ? <Empty>Every item is at or above its minimum stock.</Empty> : (
-              <ul data-stock-alerts>
-                {stock.lowest.map((s) => {
-                  const minimum = Number(s.minimum);
-                  const share = minimum > 0 ? Math.max(0, Math.min(1, Number(s.balance) / minimum)) : 0;
-                  return (
-                    <li key={s.item_id} className="border-b border-slate-100 last:border-0">
-                      <Link href={`/dashboard/stock/${s.item_id}`} className="-mx-2 block rounded-lg px-2 py-2.5 transition-colors hover:bg-brand-50/50">
-                        <span className="flex items-baseline justify-between gap-3 text-sm">
-                          <span className="min-w-0 truncate font-medium text-slate-900">{s.item_name}</span>
-                          <span className="shrink-0 text-xs text-slate-600 tabular-nums">{plainQuantity(s.balance)} / {plainQuantity(s.minimum)} {s.unit}</span>
-                        </span>
-                        <span aria-hidden className="mt-2 block h-1.5 overflow-hidden rounded-full bg-slate-100">
-                          <span className={cn("block h-full rounded-full", share === 0 ? "bg-red-500" : "bg-amber-500")} style={{ width: `${Math.max(share * 100, 3)}%` }} />
-                        </span>
-                        <span className="mt-1 block text-xs text-amber-800">needs {plainQuantity(s.needed)} {s.unit}</span>
-                      </Link>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </Panel>
-        )}
-
-        {spending && (
-          <Panel className={payments ? "xl:col-span-2" : "xl:col-span-3"} title="Purchase spending" icon={Wallet} href="/dashboard/analytics" linkLabel="Analysis"
-            subtitle={`${formatDay(spending.periods.current.date_from)} – ${formatDay(spending.periods.current.date_to)} against the same days last month`}>
-            <dl className="grid grid-cols-1 gap-3 min-[420px]:grid-cols-3">
-              {[["This period", formatRupees(spending.current)], ["Same days last month", formatRupees(spending.previous)], ["Change", percentText(spending.change_percent)]].map(([label, value]) => (
-                <div key={label} className="rounded-xl bg-slate-50 px-4 py-3">
-                  <dt className="text-xs text-slate-500">{label}</dt>
-                  <dd className="font-display mt-1 text-lg font-medium text-slate-900">{value}</dd>
-                </div>
-              ))}
-            </dl>
-            {spending.top_categories.length > 0 ? (
-              <div className="mt-5">
-                <BarList color={SERIES.coffee} measureLabel="Spending by category this month" rows={spending.top_categories.map((c) => ({
-                  id: c.category_id, label: c.category_name ?? "—", value: Number(c.value), display: formatRupees(c.value) }))} />
-              </div>
-            ) : <Empty>No supplier bills this month yet.</Empty>}
-          </Panel>
-        )}
-
-        {payments && (
-          <Panel className={spending ? "" : "xl:col-span-3"} title="Payables" subtitle="What is owed to suppliers today" icon={FileText}
-            href="/dashboard/supplier-balances" linkLabel="Balances">
-            {payments.top_outstanding.length === 0 ? <Empty>Nothing is owed to suppliers.</Empty> : (
-              <ul>
-                {payments.top_outstanding.map((s) => (
-                  <Row key={s.supplier_id}>
-                    <span className="min-w-0 truncate font-medium text-slate-900">{s.supplier_name}</span>
-                    <span className="shrink-0 text-right text-slate-600"><span className="tabular-nums">{formatRupees(s.outstanding)}</span><span className="block text-xs text-slate-500">{s.open_bill_count} bills</span></span>
+            {(o.low_stock || o.expiring) && (
+              <ListPanel title="Stock watch" icon={PackageX} href="/dashboard/items" may={may} empty="Every item is above its minimum and in date.">
+                {[...(o.expiring ?? []).slice(0, 4), ...(o.low_stock ?? []).slice(0, 4)].map((x, i) => (
+                  <Row key={`${x.title}-${i}`} href={x.link} may={may}>
+                    <Dot health={x.type === "EXPIRED" || x.severity === "CRITICAL" ? "critical" : "warning"} />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[13px] font-medium text-slate-800">{x.title}</span>
+                      <span className="block truncate text-xs text-slate-500">{x.type_label}</span>
+                    </span>
                   </Row>
                 ))}
-              </ul>
+              </ListPanel>
             )}
-            <p className="mt-3 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600">Paid this month: <span className="font-medium text-slate-800">{formatRupees(payments.paid_this_month)}</span></p>
-          </Panel>
-        )}
-
-        {planning && (
-          <Panel title="Meal planning" subtitle="Plans for the next seven days" icon={CalendarRange} href="/dashboard/meal-plans" linkLabel="Plans">
-            {planning.upcoming.length === 0 ? <Empty>No meal plan for the next seven days.</Empty> : (
-              <ul>
-                {planning.upcoming.map((p) => (
-                  <Row key={p.id} href={`/dashboard/meal-plans/${p.id}`}>
-                    <span className="min-w-0"><span className="font-medium text-slate-900">{p.meal_session_name}</span><span className="block text-xs text-slate-500">{formatDay(p.plan_date)} · {p.expected_headcount} people</span></span>
-                    <StatusBadge status={p.status} />
-                  </Row>
-                ))}
-              </ul>
-            )}
-            <p className="mt-3 text-xs text-slate-500">{planning.approved_standards} approved portion standards · {planning.draft_standards} drafts</p>
-          </Panel>
-        )}
-
-        {outsourced && (
-          <Panel title="Outsourced food" subtitle="Yesterday to the day after tomorrow" icon={Soup}
-            href="/dashboard/outsourced-food" linkLabel="Orders">
-            {outsourced.orders.length === 0 ? <Empty>No outsourced order around today.</Empty> : (
-              <ul>
-                {outsourced.orders.map((o) => (
-                  <Row key={o.id} href={`/dashboard/outsourced-food/${o.id}`}>
-                    <span className="min-w-0"><span className="font-medium text-slate-900">{o.order_number}</span>
-                      <span className="block text-xs text-slate-500">{o.meal_session_name} · {formatDay(o.meal_date)} · {o.supplier_name}</span></span>
-                    {o.receiving_status && <Badge tone={o.receiving_status === "RECEIVED" ? "success" : "warning"}>{humanize(o.receiving_status)}</Badge>}
-                  </Row>
-                ))}
-              </ul>
-            )}
-            {outsourced.planned_cost_this_month !== undefined && (
-              <p className="mt-3 text-xs text-slate-500">Planned cost of this month&rsquo;s ordered meals: {formatRupees(outsourced.planned_cost_this_month)}</p>
-            )}
-          </Panel>
-        )}
-
-        {data.activity && (
-          <Panel title="Recent activity" subtitle="Latest recorded actions on this campus" icon={History}
-            href={canAccessPath(role, "/dashboard/audit", permissions) ? "/dashboard/audit" : undefined} linkLabel="Audit log">
-            {data.activity.length === 0 ? <Empty>No recorded activity yet.</Empty> : (
-              <ol className="relative mt-1 space-y-4 border-l border-slate-200 pl-5">
-                {data.activity.slice(0, 7).map((a) => (
-                  <li key={a.id} className="relative text-sm">
-                    <span aria-hidden className="absolute top-1.5 -left-[25px] h-2 w-2 rounded-full bg-brand-500 ring-4 ring-white" />
-                    <p className="text-slate-800"><span className="font-medium text-slate-900">{a.user_name}</span> · {humanize(a.action).toLowerCase()} {humanize(a.entity_type).toLowerCase()}{a.entity_id ? ` #${a.entity_id}` : ""}</p>
-                    <p className="text-xs text-slate-500">{formatDateTime(a.created_at)}</p>
-                  </li>
-                ))}
-              </ol>
-            )}
-          </Panel>
-        )}
-
-        {data.team && (
-          <Panel title="Team and access" icon={Users} href="/dashboard/staff" linkLabel="Staff">
-            <ul>
-              <Row><span>Admins</span><span className="font-medium tabular-nums">{data.team.active_admins}</span></Row>
-              <Row><span>Kitchen managers</span><span className="font-medium tabular-nums">{data.team.active_kitchen_managers}</span></Row>
-              <Row><span>Staff</span><span className="font-medium tabular-nums">{data.team.active_staff}</span></Row>
-              <Row><span>Staff with no access assigned</span><span className="font-medium tabular-nums">{data.team.staff_without_access}</span></Row>
-              <Row><span>Inactive accounts</span><span className="font-medium tabular-nums">{data.team.inactive_users}</span></Row>
-            </ul>
-          </Panel>
-        )}
-
-        {canCopilot && (
-          <section className="relative flex min-w-0 flex-col justify-between overflow-hidden rounded-2xl bg-slate-900 p-6 text-white shadow-card">
-            <div aria-hidden className="pointer-events-none absolute -right-10 -bottom-16 h-52 w-52 rounded-full bg-brand-600/40 blur-3xl" />
-            <div className="relative">
-              <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-white/10 text-brand-200 ring-1 ring-white/15"><Bot size={19} aria-hidden /></span>
-              <h2 className="font-display mt-4 text-xl font-medium">Kitchen Copilot</h2>
-              <p className="mt-1.5 text-sm leading-relaxed text-white/70">Plan and order for a meal, explain this month&rsquo;s spending, or look into a stock difference. Nothing changes until a person approves it.</p>
-            </div>
-            <Link href="/dashboard/copilot" className="relative mt-6 inline-flex w-fit items-center gap-2 rounded-[10px] bg-white px-4 py-2 text-sm font-medium text-slate-900 transition-colors hover:bg-brand-50">
-              Open Copilot <ArrowRight size={15} aria-hidden />
-            </Link>
-          </section>
-        )}
-      </div>
-
-      {shortcuts.length > 0 && (
-        <Card>
-          <CardHeader title="Shortcuts" subtitle="The screens you use most" icon={ArrowUpRight} iconTone="brand" />
-          <Shortcuts items={shortcuts} />
-        </Card>
+          </div>
+        </section>
       )}
 
-      <p className="text-xs text-slate-500">Data generated {formatDateTime(data.generated_at)} · campus-scoped</p>
-    </div>
+      {/* 8. Records */}
+      <section className="space-y-3">
+        <SectionTitle title="Records" description="The latest entries behind the figures above." />
+        <div className="grid gap-4 lg:grid-cols-2">
+          {o.purchase_orders && (
+            <TablePanel title="Open purchase orders" icon={ClipboardList} href="/dashboard/purchase-orders" may={may}
+              empty="No open purchase orders." head={["Order", "Supplier", "Expected", "Status"]}
+              rows={o.purchase_orders.open.map((p) => ({
+                key: p.id, href: `/dashboard/purchase-orders/${p.id}`,
+                cells: [<span key="n" className="font-medium text-slate-800">{p.number}</span>, p.supplier ?? "—",
+                  p.expected_date ? formatDay(p.expected_date) : "—",
+                  <Badge key="s" tone={p.late ? "danger" : p.status === "PLACED" ? "brand" : "neutral"}>{p.late ? "Late" : p.status === "PLACED" ? "Placed" : "Draft"}</Badge>],
+              }))} />
+          )}
+          {l.recent_purchases && (
+            <TablePanel title="Recent supplier bills" icon={ShoppingCart} href="/dashboard/purchases" may={may}
+              empty="No supplier bills yet." head={["Bill", "Supplier", "Date", "Amount"]}
+              rows={l.recent_purchases.map((p) => ({
+                key: p.id, href: `/dashboard/purchases?purchase=${p.id}`,
+                cells: [<span key="r" className="font-medium text-slate-800">{p.reference ?? `#${p.id}`}</span>, p.supplier ?? "—",
+                  formatDay(p.date), <span key="a" className="tabular-nums">{inr(p.amount)}</span>],
+              }))} />
+          )}
+          {o.consumption && (
+            <TablePanel title="Recent consumption" icon={ChefHat} href="/dashboard/consumption" may={may}
+              empty="No consumption recorded yet." head={["Date", "Meal", "Food", "Items"]}
+              rows={o.consumption.recent.map((r) => ({
+                key: r.id, href: "/dashboard/consumption",
+                cells: [formatDay(r.date), r.meal ? MEAL_NAMES[r.meal] ?? r.meal : "—", r.food ?? <span key="f" className="text-slate-400">Not assigned</span>,
+                  <span key="i" className="tabular-nums">{r.items}</span>],
+              }))} />
+          )}
+          <TablePanel title="Pending tasks" icon={ListTodo} href="/dashboard/tasks" may={may}
+            empty="No open tasks." head={["Task", "Assigned to", "Due"]}
+            rows={l.pending_tasks.map((t) => ({
+              key: t.id, href: "/dashboard/tasks",
+              cells: [<span key="t" className="font-medium text-slate-800">{t.title}</span>, t.assigned_to ?? "—",
+                t.overdue ? <Badge key="d" tone="danger">{t.due_date ? formatDay(t.due_date) : "Overdue"}</Badge> : t.due_date ? formatDay(t.due_date) : "—"],
+            }))} />
+        </div>
+      </section>
+    </>
+  );
+}
+
+function TodayPanel({ overview, may }: { overview: DashboardOverview; may: May }) {
+  if (!overview.menu_today && !overview.headcount_today) return null;
+  const menus = overview.menu_today ?? [];
+  const heads = Object.fromEntries((overview.headcount_today ?? []).map((h) => [h.meal, h.headcount]));
+  const meals = ["BREAKFAST", "LUNCH", "SNACK", "DINNER"] as const;
+  return (
+    <Panel title="Today's kitchen" subtitle="Menu and people served today" href="/dashboard/daily-menu" may={may} flush>
+      <ul className="divide-y divide-slate-100">
+        {meals.map((m) => {
+          const menu = menus.find((x) => x.meal === m);
+          return (
+            <li key={m} className="flex items-start gap-3 px-5 py-2.5">
+              <span className="w-24 shrink-0 text-[13px] font-medium text-slate-700">{MEAL_NAMES[m]}</span>
+              <span className="min-w-0 flex-1 text-[13px] text-slate-600">
+                {menu?.items.length ? <span className="line-clamp-2">{menu.items.join(", ")}</span> : <span className="text-slate-400">No menu</span>}
+              </span>
+              {overview.headcount_today && (
+                <span className="shrink-0 text-right text-[13px] font-semibold text-slate-900 tabular-nums" title="People served">
+                  {count(heads[m] ?? 0)}
+                </span>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </Panel>
   );
 }

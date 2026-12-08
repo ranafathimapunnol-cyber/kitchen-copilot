@@ -126,7 +126,9 @@ def test_admin_supplier_writes_are_unchanged(client, setup_data):
 def test_staff_supplier_access_still_follows_assignments(
     client, db, setup_data
 ):
-    # The Kitchen Manager rule must not change STAFF behaviour.
+    # The Kitchen Manager rule must not change STAFF behaviour. Since
+    # 4 Dec 2026 inventory.create/update are not STAFF-assignable, so rows
+    # written straight into the database grant nothing.
     staff = create_test_user(db, setup_data["campus"].id, "STAFF")
 
     for code in ("inventory.create", "inventory.update"):
@@ -137,13 +139,7 @@ def test_staff_supplier_access_still_follows_assignments(
     authenticate_as(client, staff)
 
     created = client.post(SUPPLIERS_URL, json={"name": "Staff Supplier"})
-    assert created.status_code == 201, created.text
-
-    updated = client.put(
-        f"{SUPPLIERS_URL}/{created.json()['id']}",
-        json={"name": "Staff Supplier Renamed"},
-    )
-    assert updated.status_code == 200, updated.text
+    assert created.status_code == 403, created.text
 
 
 # ------------------------------------------------------------

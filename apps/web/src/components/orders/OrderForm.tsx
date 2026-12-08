@@ -9,6 +9,7 @@ import { ENDPOINTS } from "@/lib/api/endpoints";
 import { fetchAllRecords } from "@/lib/api/list";
 import {
   hasOrderErrors,
+  orderTotals,
   validateOrderDraft,
   type OrderDraft,
   type OrderErrors,
@@ -37,7 +38,7 @@ type MasterData = {
 
 const byName = <T extends { name: string }>(a: T, b: T) => a.name.localeCompare(b.name);
 
-export const emptyOrderLine = (): OrderLineDraft => ({ itemId: "", quantity: "", unitId: "", remarks: "" });
+export const emptyOrderLine = (): OrderLineDraft => ({ itemId: "", quantity: "", unitId: "", remarks: "", rate: "" });
 
 export const emptyOrderDraft = (): OrderDraft => ({
   supplierId: "",
@@ -169,6 +170,7 @@ export default function OrderForm({
     ? master.suppliers
     : [...master.suppliers, { id: Number(draft.supplierId), name: "Inactive supplier", is_active: false }];
   const itemOptions = master.items.map((row) => ({ value: String(row.id), label: row.name }));
+  const totals = orderTotals(draft.lines);
 
   return (
     <form onSubmit={submit} noValidate className="space-y-6" data-order-form>
@@ -244,11 +246,12 @@ export default function OrderForm({
       <Card>
         <CardHeader
           title="Items to order"
-          subtitle={`${draft.lines.length} line${draft.lines.length === 1 ? "" : "s"} · quantities only; prices come from the supplier's bill`}
+          subtitle={`${draft.lines.length} line${draft.lines.length === 1 ? "" : "s"} · expected prices are optional estimates; the supplier's bill is the cost of record`}
         />
         <CardBody className="space-y-4">
           {errors?.lines && <Alert tone="error">{errors.lines}</Alert>}
           {draft.lines.map((line, index) => {
+            const amount = totals.lines[index];
             const lineErrors = errors?.lineErrors[index] ?? {};
             const units = allowedUnits(master, line.itemId);
             const item = master.items.find((row) => String(row.id) === line.itemId);
@@ -259,7 +262,7 @@ export default function OrderForm({
                 className="rounded-lg border border-slate-200 p-4"
                 aria-label={`Order line ${index + 1}`}
               >
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-[minmax(0,3fr)_minmax(0,1.3fr)_minmax(0,1.2fr)_minmax(0,2.5fr)_auto] lg:items-start">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-[minmax(0,2.8fr)_minmax(0,1.1fr)_minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,2fr)_auto] lg:items-start">
                   <Field label="Item" required error={lineErrors.item} hint={category ? `Category: ${category}` : undefined}>
                     {({ id, describedBy }) => (
                       <SearchSelect
@@ -316,6 +319,23 @@ export default function OrderForm({
                       </SelectInput>
                     )}
                   </Field>
+                  <Field label="Expected price / unit" error={lineErrors.rate}
+                    hint={amount ? `Line ≈ ₹${Number(amount).toLocaleString("en-IN", { minimumFractionDigits: 2 })}` : "Optional"}>
+                    {({ id, describedBy }) => (
+                      <TextInput
+                        id={id}
+                        aria-describedby={describedBy}
+                        aria-invalid={Boolean(lineErrors.rate)}
+                        inputMode="decimal"
+                        autoComplete="off"
+                        placeholder="₹ 0.00"
+                        className="tabular-nums"
+                        value={line.rate ?? ""}
+                        disabled={saving}
+                        onChange={(event) => setLine(index, { rate: event.target.value })}
+                      />
+                    )}
+                  </Field>
                   <Field label="Line remarks">
                     {({ id }) => (
                       <TextInput
@@ -340,9 +360,23 @@ export default function OrderForm({
               </fieldset>
             );
           })}
-          <Button variant="secondary" icon={<Plus size={15} aria-hidden />} disabled={saving} onClick={addLine}>
-            Add item
-          </Button>
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <Button variant="secondary" icon={<Plus size={15} aria-hidden />} disabled={saving} onClick={addLine}>
+              Add item
+            </Button>
+            <p className="text-sm text-slate-600" data-order-total>
+              {totals.total ? (
+                <>Estimated total{" "}
+                  <span className="font-semibold text-slate-900 tabular-nums">
+                    ₹{Number(totals.total).toLocaleString("en-IN", { minimumFractionDigits: 2 })}
+                  </span>
+                  {totals.priced < draft.lines.length && (
+                    <span className="text-slate-500"> · {totals.priced} of {draft.lines.length} lines priced</span>
+                  )}
+                </>
+              ) : "Add expected prices to see an estimated total"}
+            </p>
+          </div>
         </CardBody>
       </Card>
 

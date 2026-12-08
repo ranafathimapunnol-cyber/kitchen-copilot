@@ -56,6 +56,10 @@ export type OrderSummary = {
   remarks: string | null;
   line_count: number;
   bill_count: number;
+  /** Sum of the priced lines (quantity x expected price), or null when no
+   * line has a price. An estimate: the supplier bill is the cost of record. */
+  estimated_total?: string | null;
+  priced_line_count?: number;
   receiving_state: ReceivingState;
   over_billed: boolean;
   created_by_name: string | null;
@@ -80,6 +84,9 @@ export type OrderLine = {
   unit_id: number;
   unit_symbol: string | null;
   remarks: string | null;
+  /** Expected price per unit and line total (null when not given). */
+  unit_rate?: string | null;
+  line_total?: string | null;
   ordered_quantity: string;
   billed_quantity: string;
   received_quantity: string;
@@ -97,11 +104,32 @@ export type OrderDetail = OrderSummary & {
   items: OrderLine[];
   bills: { purchase_id: number; invoice_number: string; purchase_date: string }[];
   history: { action: string; user_name: string; at: string; reason: string | null }[];
+  /** Placed -> delivered -> billed -> paid, and the open tracking task (5 Dec 2026). */
+  tracking?: OrderTracking;
 };
 
 export type OrderListResponse = Page<OrderSummary> & {
   status_counts: Record<OrderStatus, number>;
+  /** Receiving progress of placed orders. */
+  receiving_counts?: Record<ReceivingState, number>;
 };
+
+/** The Purchase Orders summary figures. "Completed" is a closed order or a
+ * placed one whose goods have all arrived. */
+export function orderSummary(response: Pick<OrderListResponse, "status_counts" | "receiving_counts"> | null) {
+  if (!response) return null;
+  const s = response.status_counts;
+  const r = response.receiving_counts ?? { NOT_RECEIVED: 0, PARTLY_RECEIVED: 0, RECEIVED: 0 };
+  return {
+    total: s.DRAFT + s.PLACED + s.CLOSED + s.CANCELLED,
+    draft: s.DRAFT,
+    placed: s.PLACED,
+    awaiting: r.NOT_RECEIVED,
+    partly: r.PARTLY_RECEIVED,
+    completed: s.CLOSED + r.RECEIVED,
+    cancelled: s.CANCELLED,
+  };
+}
 
 export type BillableOrder = {
   id: number;
@@ -136,3 +164,12 @@ export const canCreateOrders = (role: string, permissions: string[]) =>
 /** Edit a draft, place, close or cancel. */
 export const canManageOrders = (role: string, permissions: string[]) =>
   holds(role, permissions, "purchase_order.update");
+
+export type OrderTracking = {
+  placed: boolean;
+  receiving: "NOT_RECEIVED" | "PARTLY_RECEIVED" | "RECEIVED";
+  billed: boolean;
+  payment: "NOT_BILLED" | "UNPAID" | "PARTLY_PAID" | "PAID";
+  next_due_date: string | null;
+  task: { id: number; title: string; status: string; due_date: string | null; assigned_to: string | null } | null;
+};

@@ -39,7 +39,8 @@ test("27 Nov 2026: Copilot, reports, tasks and receipts follow their codes for S
   assert.equal(canAccessPath("STAFF", "/dashboard/reports", ["dashboard.read"]), false);
   assert.equal(canAccessPath("STAFF", "/dashboard/reports", ["report.read"]), true);
   assert.equal(canAccessPath("STAFF", "/dashboard/tasks", ["task.read"]), true);
-  assert.equal(canAccessPath("STAFF", "/dashboard/tasks", []), false);
+  // 3 Dec 2026: everyone sees the tasks assigned to them, with or without task.read.
+  assert.equal(canAccessPath("STAFF", "/dashboard/tasks", []), true);
   assert.equal(canAccessPath("STAFF", "/dashboard/receipts", ["goods_receipt.read"]), true);
   assert.equal(canAccessPath("STAFF", "/dashboard/receipts", ["inventory.read"]), true);
   assert.equal(canAccessPath("STAFF", "/dashboard/receipts/new", ["goods_receipt.read"]), false);

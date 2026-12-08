@@ -1,14 +1,15 @@
 "use client";
 
 import Link from "next/link";
-import { CheckCircle2, ClipboardSignature, Database, ExternalLink, ListTree, XCircle } from "lucide-react";
+import { CheckCircle2, ClipboardSignature, Database, ExternalLink, ListTree, Send, XCircle } from "lucide-react";
 
 import {
-  ACTION_LABELS, TOOL_LABELS, WORKFLOW_LABELS, proposalLines,
-  type AgentMessage, type AgentProposal,
+  ACTION_LABELS, PROPOSAL_STATUS_LABELS, PROPOSAL_STATUS_TONES, TOOL_LABELS, proposalLines, visibleSteps, workflowBadge, requestActions,
+  type AgentMessage, type AgentProposal, type ProposalStatus,
 } from "@/lib/agent";
+import type { LiveAnswer } from "./CopilotProvider";
 import { formatDateTime } from "@/lib/payments";
-import Badge, { StatusBadge } from "@/components/ui/Badge";
+import Badge from "@/components/ui/Badge";
 import Button from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
 import { TBody, TD, TH, THead, TR, Table } from "@/components/ui/Table";
@@ -29,12 +30,22 @@ export function CopilotMark({ size = 22, className }: { size?: number; className
 }
 
 const STATUS_RAIL: Record<string, string> = {
-  PENDING: "bg-amber-500", EXECUTING: "bg-amber-500", EXECUTED: "bg-emerald-600", REJECTED: "bg-slate-400",
+  DRAFT: "bg-slate-400", PENDING: "bg-amber-500", APPROVED: "bg-brand-600", EXECUTING: "bg-brand-600", EXECUTED: "bg-emerald-600",
+  REJECTED: "bg-slate-400", CANCELLED: "bg-slate-300", EXPIRED: "bg-slate-300",
 };
 
-export function ProposalCard({ p, onDecide, compact = false }: { p: AgentProposal; onDecide: Decide; compact?: boolean }) {
+export type RequestAction = (p: AgentProposal, kind: "submit" | "cancel") => void;
+
+/** A request prepared by Copilot. A recommendation never shows here; only
+ * requests, and each state says plainly whether anything has changed. */
+export function ProposalCard({ p, onDecide, onRequest, compact = false }: {
+  p: AgentProposal; onDecide: Decide; onRequest?: RequestAction; compact?: boolean;
+}) {
+  const can = requestActions(p);
+  const receipt = p.action_type === "RECORD_STOCK_RECEIPT";
+  const status = (p.status in PROPOSAL_STATUS_LABELS ? p.status : "PENDING") as ProposalStatus;
   return (
-    <div className="relative overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs" data-proposal={p.status}>
+    <div className="relative overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs" data-proposal={p.status} data-request={p.id}>
       <span aria-hidden className={cn("absolute inset-y-0 left-0 w-1", STATUS_RAIL[p.status] ?? "bg-red-600")} />
       <div className={cn("flex flex-wrap items-start justify-between gap-2 border-b border-dashed border-slate-200 bg-slate-50/70 py-3 pr-4", compact ? "pl-4" : "pl-5")}>
         <div className="flex min-w-0 items-start gap-3">
@@ -45,37 +56,71 @@ export function ProposalCard({ p, onDecide, compact = false }: { p: AgentProposa
           )}
           <div className="min-w-0">
             <p className="text-[10.5px] font-semibold tracking-[0.12em] text-slate-500 uppercase">
-              {ACTION_LABELS[p.action_type] ?? p.action_type} · needs a person&rsquo;s approval
+              {ACTION_LABELS[p.action_type] ?? p.action_type} · request #{p.id} · needs a person&rsquo;s approval
             </p>
             <p className="mt-0.5 font-semibold text-slate-900">{p.title}</p>
           </div>
         </div>
-        <StatusBadge status={p.status} />
+        <Badge tone={PROPOSAL_STATUS_TONES[status]} dot>{PROPOSAL_STATUS_LABELS[status]}</Badge>
       </div>
       <div className={cn("py-3.5 pr-4", compact ? "pl-4" : "pl-5")}>
         <ul className="list-disc space-y-0.5 pl-5 text-sm text-slate-700 marker:text-slate-400">
           {proposalLines(p).map((l, i) => <li key={i}>{l}</li>)}
         </ul>
         <p className="mt-2.5 text-sm leading-relaxed text-slate-600">{p.rationale}</p>
-        {p.status === "PENDING" && (
-          p.can_decide ? (
-            <div className="mt-3 flex flex-wrap gap-2">
-              <Button size="sm" icon={<CheckCircle2 size={15} />} onClick={() => onDecide(p, true)} data-approve>Approve and create</Button>
-              <Button size="sm" variant="secondary" icon={<XCircle size={15} />} onClick={() => onDecide(p, false)}>Reject</Button>
-            </div>
-          ) : <p className="mt-3 text-xs text-slate-500">Waiting for someone holding {p.required_permission} to approve it. Copilot never approves its own proposals.</p>
+        {p.status === "DRAFT" && (
+          <>
+            <p className="mt-3 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600">Draft: nothing has changed. Check the details, then submit it for approval.</p>
+            {(can.submit || can.cancel) && onRequest && (
+              <div className="mt-3 flex flex-wrap gap-2">
+                {can.submit && <Button size="sm" icon={<Send size={15} />} onClick={() => onRequest(p, "submit")} data-submit>Submit for approval</Button>}
+                {can.cancel && <Button size="sm" variant="ghost" icon={<XCircle size={15} />} onClick={() => onRequest(p, "cancel")}>Discard</Button>}
+              </div>
+            )}
+          </>
         )}
-        {p.status === "EXECUTING" && <p className="mt-3 text-sm text-amber-700">Being created…</p>}
-        {p.status === "EXECUTED" && p.result.href && (
-          <p className="mt-3 text-sm text-emerald-700">
-            Created {p.result.number} by {p.decided_by_name}.{" "}
-            <Link className="font-medium underline" href={p.result.href}>Open</Link>
+        {p.status === "PENDING" && (
+          can.decide ? (
+            <div className="mt-3 flex flex-wrap gap-2">
+              <Button size="sm" icon={<CheckCircle2 size={15} />} onClick={() => onDecide(p, true)} data-approve>{receipt ? "Approve and record" : "Approve and create"}</Button>
+              <Button size="sm" variant="secondary" icon={<XCircle size={15} />} onClick={() => onDecide(p, false)}>Reject</Button>
+              {can.cancel && onRequest && <Button size="sm" variant="ghost" onClick={() => onRequest(p, "cancel")}>Cancel request</Button>}
+            </div>
+          ) : (
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <p className="text-xs text-slate-500">{p.mine
+                ? `Waiting for someone allowed to record it (${p.required_permission}) to approve it. Nothing has changed yet.`
+                : `Waiting for someone holding ${p.required_permission} to approve it. Copilot never approves requests.`}</p>
+              {can.cancel && onRequest && <Button size="sm" variant="ghost" icon={<XCircle size={15} />} onClick={() => onRequest(p, "cancel")}>Cancel request</Button>}
+            </div>
+          )
+        )}
+        {(p.status === "APPROVED" || p.status === "EXECUTING") && <p className="mt-3 text-sm text-brand-800">Approved; being carried out…</p>}
+        {p.status === "EXECUTED" && (
+          <p className="mt-3 text-sm text-emerald-700" data-executed>
+            {receipt
+              ? <>Recorded after approval: {p.result.quantity} {p.result.unit} of {p.result.item}; stock is now {p.result.new_stock} {p.result.unit}. Reference {p.result.number}.</>
+              : <>Created {p.result.number} after approval.</>}{" "}
+            {p.result.href && <Link className="font-medium underline" href={p.result.href}>Open</Link>}
           </p>
         )}
-        {p.status === "FAILED" && <p className="mt-3 text-sm text-red-700">Not created: {p.error}</p>}
-        {p.status === "REJECTED" && <p className="mt-3 text-sm text-slate-600">Rejected by {p.decided_by_name}: {p.decision_note}</p>}
-        {p.status === "EXPIRED" && <p className="mt-3 text-sm text-slate-600">Expired without a decision. Ask again to prepare a fresh one.</p>}
+        {p.status === "FAILED" && <p className="mt-3 text-sm text-red-700">Not carried out (nothing changed): {p.error}</p>}
+        {p.status === "REJECTED" && <p className="mt-3 text-sm text-slate-600">Rejected: {p.decision_note}. Nothing changed.</p>}
+        {p.status === "CANCELLED" && <p className="mt-3 text-sm text-slate-600">Cancelled{p.decision_note ? `: ${p.decision_note}` : ""}. Nothing changed.</p>}
+        {p.status === "EXPIRED" && <p className="mt-3 text-sm text-slate-600">Expired without a decision. Nothing changed; ask again to prepare a fresh one.</p>}
       </div>
+    </div>
+  );
+}
+
+/** The answer while it streams in: the plan, each check as it completes, and the text. */
+export function LiveReply({ live }: { live: LiveAnswer }) {
+  return (
+    <div className="space-y-2" role="status" aria-live="polite" data-live>
+      <ToolLine tools={live.tools} />
+      {live.text ? (
+        <div className="rounded-2xl rounded-tl-md border border-slate-200 bg-white px-4 py-3.5 text-sm leading-relaxed whitespace-pre-line text-slate-800">{live.text}</div>
+      ) : <Thinking label={live.tools.length ? "Writing the answer…" : "Checking your records…"} />}
     </div>
   );
 }
@@ -98,12 +143,14 @@ export function ToolLine({ tools }: { tools: { name: string; ok: boolean }[] }) 
   );
 }
 
-export function Answer({ m, proposals, onChoice, onDecide, busy, compact = false }: {
+export function Answer({ m, proposals, onChoice, onDecide, onRequest, busy, compact = false }: {
   m: AgentMessage; proposals: AgentProposal[]; onChoice: (t: string) => void;
-  onDecide: Decide; busy: boolean; compact?: boolean;
+  onDecide: Decide; onRequest?: RequestAction; busy: boolean; compact?: boolean;
 }) {
   const p = m.payload;
   const mine = proposals.filter((x) => p.proposal_ids?.includes(x.id));
+  const badge = workflowBadge(p.workflow);
+  const steps = visibleSteps(p.plan, p);
   return (
     <div className="flex gap-3" data-answer={p.status}>
       {!compact && (
@@ -113,20 +160,20 @@ export function Answer({ m, proposals, onChoice, onDecide, busy, compact = false
       )}
       <div className="min-w-0 flex-1 space-y-3">
         <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-          {p.workflow && <Badge tone="brand">{WORKFLOW_LABELS[p.workflow] ?? p.workflow}</Badge>}
+          {badge && <Badge tone="brand">{badge}</Badge>}
           {p.status === "not_allowed" && <Badge tone="danger">Not allowed</Badge>}
           {p.status === "needs_info" && <Badge tone="warning">Needs a detail</Badge>}
           {p.status === "error" && <Badge tone="danger">Stopped</Badge>}
           <span>{formatDateTime(m.created_at)}</span>
         </div>
         {p.tools && p.tools.length > 0 && <ToolLine tools={p.tools} />}
-        {p.plan && p.plan.length > 0 && p.status !== "needs_info" && (
+        {steps.length > 0 && (
           <details className="group rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm">
             <summary className="flex cursor-pointer list-none items-center gap-2 font-medium text-slate-700">
-              <ListTree size={15} aria-hidden className="text-slate-500" /> How I worked on this ({p.plan.length} steps)
+              <ListTree size={15} aria-hidden className="text-slate-500" /> How I worked on this ({steps.length} {steps.length === 1 ? "step" : "steps"})
             </summary>
             <ol className="mt-2.5 space-y-1.5 text-slate-600">
-              {p.plan.map((s, i) => (
+              {steps.map((s, i) => (
                 <li key={i} className="flex gap-2.5">
                   <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-white text-[11px] font-semibold text-slate-700 ring-1 ring-slate-200">{i + 1}</span>
                   <span>{s}</span>
@@ -161,7 +208,7 @@ export function Answer({ m, proposals, onChoice, onDecide, busy, compact = false
             {p.sources.map((s) => <p key={s.source} className="mt-1 text-slate-600"><span className="font-medium">{s.title}</span> ({s.source}): {s.excerpt}</p>)}
           </div>
         )}
-        {mine.map((x) => <ProposalCard key={x.id} p={x} onDecide={onDecide} compact={compact} />)}
+        {mine.map((x) => <ProposalCard key={x.id} p={x} onDecide={onDecide} onRequest={onRequest} compact={compact} />)}
         {p.links && p.links.length > 0 && (
           <div className="flex flex-wrap gap-2">
             {p.links.map((l) => (

@@ -148,10 +148,30 @@ from app.models.platform import (  # noqa: E402
 
 __all__ += ["Organization", "PlatformAuditLog", "CampusIntegration", "ErpSyncRun", "ErpHeadcountImport"]
 
-from app.models.tasks import StaffTask  # noqa: E402
+from app.models.tasks import StaffTask, TaskAttachment, TaskComment  # noqa: E402
 
-__all__ += ["StaffTask"]
+__all__ += ["StaffTask", "TaskComment", "TaskAttachment"]
 
-from app.models.daily_menus import DailyMenu  # noqa: E402
+from app.models.daily_menus import DailyMealRecord, DailyMenu  # noqa: E402
 
-__all__ += ["DailyMenu"]
+__all__ += ["DailyMenu", "DailyMealRecord"]
+
+from app.models.kitchen_ops import (  # noqa: E402
+    Alert,
+    AlertActionRun,
+    AlertRule,
+    HygieneInspection,
+    KitchenStaff,
+    Notification,
+)
+
+__all__ += ["KitchenStaff", "HygieneInspection", "AlertRule", "Alert", "AlertActionRun", "Notification"]
+
+from app.models.automation import (  # noqa: E402
+    AlertActionExecution,
+    AlertRuleVersion,
+    EmailDelivery,
+    RuleEvaluation,
+)
+
+__all__ += ["AlertRuleVersion", "RuleEvaluation", "AlertActionExecution", "EmailDelivery"]

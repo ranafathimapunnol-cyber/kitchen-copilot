@@ -14,7 +14,7 @@ export type PlatformUser = {
 
 export type ErpStatus = {
   kind: "ERP_HEADCOUNT";
-  state: "NOT_CONFIGURED" | "DISABLED" | "AWAITING_CONTRACT";
+  state: "NOT_CONFIGURED" | "DISABLED" | "READY";
   label: string;
   enabled: boolean;
   base_url: string | null;
@@ -24,7 +24,7 @@ export type ErpStatus = {
   last_sync_at: string | null;
   last_sync_status: string | null;
   last_error: string | null;
-  contract: "pending";
+  contract: string;
 };
 
 export type CampusUsers = { total: number; active: number; ADMIN: number; KITCHEN_MANAGER: number; STAFF: number };
@@ -34,10 +34,11 @@ export type CampusOperations = {
   pending_adjustments: number;
   meals_awaiting_close: number;
   open_meal_records: number;
-  draft_plans: number;
-  outstanding_payables: string;
-  open_bills: number;
 };
+
+/** Operational counts for a campus in the period. The platform receives no
+ * campus financial figure (bills, purchases, payables, payments). */
+export type CampusPeriodCounts = { headcount: number; consumption_records: number; waste_entries: number; open_tasks: number };
 
 /** Version tokens of the campus logo and photo (null = none). */
 export type CampusMedia = { logo: string | null; photo: string | null; available: boolean };
@@ -50,7 +51,7 @@ export type CampusRow = {
   organization_id: number | null;
   organization_name?: string | null;
   users: CampusUsers;
-  purchases: { bill_count: number; total: string };
+  activity: CampusPeriodCounts;
   last_activity_at: string | null;
   erp: ErpStatus;
   operations?: CampusOperations;
@@ -87,18 +88,29 @@ export type AuditRow = {
   details: Record<string, unknown>;
 };
 
-export type Overview = {
+export type Organization = {
+  id: number; name: string; code: string; is_active: boolean; campus_count: number; created_at: string | null;
+  /** Active Organisation Admin accounts. */
+  admin_count: number;
+  media?: CampusMedia;
+};
+
+export type OrgAdmin = { id: number; full_name: string; email: string; is_active: boolean; password_set: boolean; last_login_at: string | null };
+
+/** A single-use, expiring setup link for an Organisation Admin. In "link"
+ * delivery it is returned to copy and hand over; in "email" it was sent. */
+export type OrgInvite = {
+  admin: OrgAdmin; delivery: "link" | "email"; expires_at: string;
+  path?: string; link?: string | null;
+};
+
+/** One organisation with its campuses, owner accounts and operational counts
+ * for a period. No campus financial figure is returned by the API. */
+export type OrganizationDetail = Organization & {
   period: Period;
-  generated_at: string;
-  totals: {
-    campuses: number; active_campuses: number; inactive_campuses: number;
-    users: number; active_users: number; admins: number; kitchen_managers: number; staff: number;
-    purchases_total: string; bills: number; outstanding_payables: string;
-    items_below_minimum: number; items_out_of_stock: number; erp_configured: number;
-  };
-  campuses: (CampusRow & { operations: CampusOperations })[];
-  alerts: Alert[];
-  activity: AuditRow[];
+  owners: { id: number; full_name: string; email: string; is_active: boolean; last_login_at: string | null }[];
+  campuses: ({ id: number; name: string; code: string; is_active: boolean; active_users: number; media?: CampusMedia } & CampusPeriodCounts)[];
+  totals: { campuses: number; active_campuses: number; active_users: number } & CampusPeriodCounts;
 };
 
 export type PlatformUserRow = {
@@ -132,18 +144,15 @@ export function auditSentence(row: AuditRow, campusNames: Record<number, string>
   const action = ACTION_LABELS[row.action] ?? row.action;
   const target = row.target_type === "CAMPUS" && row.campus_id
     ? campusNames[row.campus_id] ?? `campus #${row.campus_id}`
-    : row.target_type === "PLATFORM_SESSION" ? "" : row.target_type.toLowerCase().replaceAll("_", " ");
+    : row.target_type === "PLATFORM_SESSION" ? ""
+    : row.target_type === "ORGANIZATION" ? "organisation" : row.target_type.toLowerCase().replaceAll("_", " ");
   const outcome = row.outcome === "SUCCESS" ? "" : row.outcome === "DENIED" ? " (refused)" : " (failed)";
   return `${action}${target ? ` · ${target}` : ""}${outcome}`;
 }
 
-export function money(value: string | number): string {
-  return new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", minimumFractionDigits: 2, maximumFractionDigits: 2 })
-    .format(Number(value));
-}
-
-export const n = (value: number) => value.toLocaleString("en-IN");
-
+export const n = (value: number | null | undefined) =>
+  (typeof value === "number" && Number.isFinite(value) ? value : 0)
+    .toLocaleString("en-IN");
 /** First day of this month to today, as yyyy-mm-dd (local time). */
 export function monthToDate(today = new Date()): Period {
   const pad = (v: number) => String(v).padStart(2, "0");
@@ -162,14 +171,40 @@ export function query(params: Record<string, string | number | null | undefined>
 export const ERP_STATE_TONE: Record<ErpStatus["state"], "neutral" | "warning" | "brand"> = {
   NOT_CONFIGURED: "neutral",
   DISABLED: "neutral",
-  AWAITING_CONTRACT: "warning",
+  READY: "brand",
 };
 
 export const MEDIA_SPECS = {
   logo: { label: "Logo", hint: "Square works best. PNG, JPEG or WebP up to 5 MB; stored as PNG, at most 512 px, transparency kept." },
-  photo: { label: "Campus photo", hint: "PNG, JPEG or WebP up to 5 MB; stored as JPEG, at most 1600 px. Location and camera details are removed." },
+  photo: { label: "Cover photo", hint: "Wide works best. PNG, JPEG or WebP up to 5 MB; stored as JPEG, at most 1600 px. Location and camera details are removed." },
 } as const;
 
+/** Whose images: a campus's or an organisation's (separate files). */
+export type MediaOwner = "campuses" | "organizations";
+
 export function mediaPath(campusId: number, kind: "logo" | "photo", version: string): string {
-  return `${PLATFORM_API}/campuses/${campusId}/media/${kind}?v=${version}`;
+  return ownerMediaPath("campuses", campusId, kind, version);
+}
+
+export function ownerMediaPath(owner: MediaOwner, id: number, kind: "logo" | "photo", version: string): string {
+  return `${PLATFORM_API}/${owner}/${id}/media/${kind}?v=${version}`;
+}
+
+/** The full setup link of an invitation: the API's absolute link when it
+ * knows the web address, otherwise this page's own origin plus the path. */
+export function inviteLink(invite: Pick<OrgInvite, "link" | "path">, origin: string): string | null {
+  if (invite.link) return invite.link;
+  return invite.path?.startsWith("/set-password#token=") ? `${origin}${invite.path}` : null;
+}
+
+export const LOGO_TYPES = ["image/png", "image/jpeg", "image/webp"] as const;
+export const LOGO_MAX_BYTES = 5 * 1024 * 1024;
+
+/** Why a chosen logo file cannot be uploaded, or null. The API checks again
+ * (it decodes and re-encodes the image); this only saves a wasted upload. */
+export function logoProblem(file: { type: string; size: number }): string | null {
+  if (!(LOGO_TYPES as readonly string[]).includes(file.type)) return "Choose a PNG, JPEG or WebP image.";
+  if (file.size === 0) return "The file is empty.";
+  if (file.size > LOGO_MAX_BYTES) return "The image is larger than 5 MB.";
+  return null;
 }

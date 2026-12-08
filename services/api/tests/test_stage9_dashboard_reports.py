@@ -200,7 +200,10 @@ def test_every_report_runs_for_managers_and_respects_permissions(client, db, spe
     keys = {r["key"] for r in catalog if not r["href"]}
     assert {"purchase_transactions", "category_expenses", "item_purchases", "price_comparison", "supplier_balances",
             "stock_movements", "low_stock", "ingredient_usage", "stock_differences", "meal_distribution", "leftovers",
-            "planned_vs_actual"} == keys
+            "daily_meals",                                          # 4 Dec 2026: meal plans out, meal records in
+            # 7 Dec 2026: the reports workspace adds these categories.
+            "consumption_records", "waste_entries", "headcount_daily", "supplier_payments", "tasks", "alerts",
+            "hygiene"} == keys
     for key in keys:
         response = client.get(f"{REPORTS}/{key}", params={"date_from": "2026-06-01", "date_to": "2026-07-31"})
         assert response.status_code == 200, (key, response.text)
@@ -217,7 +220,7 @@ def test_every_report_runs_for_managers_and_respects_permissions(client, db, spe
     assert client.get(f"{REPORTS}/catalog").status_code == 403         # Reports need report.read (27 Nov 2026)
     grant(db, a.staff, a.admin, "report.read")
     staff_keys = {r["key"] for r in ok(client.get(f"{REPORTS}/catalog"))["items"]}
-    assert staff_keys == {"meal_distribution", "leftovers"}
+    assert staff_keys == {"meal_distribution", "leftovers", "daily_meals", "headcount_daily"}
     assert client.get(f"{REPORTS}/purchase_transactions", params={"date_from": "2026-07-01", "date_to": "2026-07-31"}).status_code == 403
     assert client.post(f"{REPORTS}/item_purchases/export", json={"format": "pdf", "date_from": "2026-07-01",
                                                                  "date_to": "2026-07-31"}).status_code == 403

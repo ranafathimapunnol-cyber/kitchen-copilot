@@ -1,5 +1,6 @@
 "use client";
 
+import { safeSignInPath } from "@/lib/platformPortal";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import type { SubmitEvent } from "react";
 import Link from "next/link";
@@ -20,6 +21,8 @@ type Purpose = "setup" | "reset";
 type ChangeResult = {
   message: string;
   confirmation_email_sent: boolean;
+  /** The account's own sign-in page (campus, platform or organisation). */
+  sign_in_path?: string;
 };
 
 const MIN_LENGTH = 8;
@@ -127,7 +130,7 @@ export default function PasswordLinkForm({ purpose }: { purpose: Purpose }) {
   // After success, continue to sign-in on our own.
   useEffect(() => {
     if (!result) return;
-    const timer = window.setTimeout(() => router.replace("/login"), REDIRECT_MS);
+    const timer = window.setTimeout(() => router.replace(safeSignInPath(result.sign_in_path)), REDIRECT_MS);
     return () => window.clearTimeout(timer);
   }, [result, router]);
 
@@ -200,7 +203,7 @@ export default function PasswordLinkForm({ purpose }: { purpose: Purpose }) {
             block
             size="lg"
             className="mt-6"
-            onClick={() => router.replace("/login")}
+            onClick={() => router.replace(safeSignInPath(result.sign_in_path))}
           >
             Continue to sign in
           </Button>

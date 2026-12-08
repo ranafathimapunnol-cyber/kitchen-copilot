@@ -77,6 +77,10 @@ export type BillDraft = {
   purchaseDate: string;
   discount: string;
   extraCharges: string;
+  /** M9: tax on the bill ("" = none) and when it must be paid ("" = not
+   * given). Optional so older drafts keep working. */
+  tax?: string;
+  dueDate?: string;
   remarks: string;
   lines: DraftLine[];
 };
@@ -92,7 +96,7 @@ export type BillTotals = {
 };
 
 /** Totals the screen shows, using the API's rules: subtotal = sum of line
- * totals; grand total = subtotal − discount + extra charges. */
+ * totals; grand total = subtotal − discount + extra charges + tax. */
 export function billTotals(draft: BillDraft): BillTotals {
   const lineTotals = draft.lines.map((line) => lineTotal(line.quantity, line.unitRate));
   const subtotal = lineTotals.reduce<bigint>(
@@ -101,19 +105,26 @@ export function billTotals(draft: BillDraft): BillTotals {
   );
   const discount = toScaled(draft.discount || "0", MONEY_SCALE);
   const extra = toScaled(draft.extraCharges || "0", MONEY_SCALE);
+  const tax = toScaled(draft.tax || "0", MONEY_SCALE);
 
   return {
     lineTotals,
     subtotal: fromScaled(subtotal, MONEY_SCALE),
     discount: fromScaled(discount ?? ZERO, MONEY_SCALE),
     extraCharges: fromScaled(extra ?? ZERO, MONEY_SCALE),
-    grandTotal: fromScaled(subtotal - (discount ?? ZERO) + (extra ?? ZERO), MONEY_SCALE),
+    grandTotal: fromScaled(subtotal - (discount ?? ZERO) + (extra ?? ZERO) + (tax ?? ZERO), MONEY_SCALE),
     complete:
       lineTotals.length > 0 &&
       lineTotals.every((total) => total !== null) &&
       discount !== null &&
-      extra !== null,
+      extra !== null &&
+      tax !== null,
   };
+}
+
+/** The tax shown in the totals ("0.00" when none or malformed). */
+export function billTax(draft: BillDraft): string {
+  return fromScaled(toScaled(draft.tax || "0", MONEY_SCALE) ?? ZERO, MONEY_SCALE);
 }
 
 export type LineErrors = Partial<Record<"item" | "quantity" | "unit" | "unitRate" | "remarks", string>>;
@@ -124,6 +135,8 @@ export type DraftErrors = {
   purchaseDate?: string;
   discount?: string;
   extraCharges?: string;
+  tax?: string;
+  dueDate?: string;
   remarks?: string;
   lines?: string;
   lineErrors: LineErrors[];
@@ -176,6 +189,16 @@ export function validateBillDraft(
   const extra = toScaled(draft.extraCharges || "0", MONEY_SCALE);
   if (discount === null) errors.discount = "Up to two decimal places.";
   if (extra === null) errors.extraCharges = "Up to two decimal places.";
+  if (toScaled(draft.tax || "0", MONEY_SCALE) === null) errors.tax = "Up to two decimal places.";
+
+  const due = draft.dueDate ?? "";
+  if (due) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(due)) errors.dueDate = "Enter a valid date.";
+    // ISO dates compare correctly as text.
+    else if (/^\d{4}-\d{2}-\d{2}$/.test(draft.purchaseDate) && due < draft.purchaseDate) {
+      errors.dueDate = "The due date cannot be before the bill date.";
+    }
+  }
 
   const totals = billTotals(draft);
   if (discount !== null && totals.complete) {

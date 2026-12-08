@@ -46,7 +46,7 @@ type StaffMember = {
 
 type Permission = {
   id: number;
-  action: "CREATE" | "READ" | "UPDATE";
+  action: "CREATE" | "READ" | "UPDATE" | "ACKNOWLEDGE" | "RESOLVE" | "DELETE";
   permission_code: string;
   assignable: boolean;
 };
@@ -78,7 +78,24 @@ const ACTION_LABELS: Record<string, string> = {
   READ: "View",
   CREATE: "Create",
   UPDATE: "Edit",
+  ACKNOWLEDGE: "Acknowledge",
+  RESOLVE: "Resolve",
+  DELETE: "Delete",
 };
+
+/** Clearer labels where the action name alone would mislead. */
+const CODE_LABELS: Record<string, string> = {
+  "alert.read": "View alerts",
+  "alert.acknowledge": "Acknowledge alerts",
+  "alert.resolve": "Resolve alerts",
+  "alert_rule.read": "View alert rules",
+  "notification.read": "View notifications",
+  "notification.update": "Mark notifications as read",
+};
+
+function permissionLabel(permission: { action: string; permission_code: string }) {
+  return CODE_LABELS[permission.permission_code] ?? ACTION_LABELS[permission.action] ?? permission.action;
+}
 
 const ROLE_LABELS: Record<string, string> = {
   STAFF: "Staff",
@@ -979,7 +996,6 @@ export default function StaffManagementPage() {
                             const checked =
                               selectedPermissionIds.includes(permission.id);
 
-                            const action = permission.action;
 
                             return (
                               <label
@@ -988,7 +1004,7 @@ export default function StaffManagementPage() {
                               >
                                 <div>
                                   <p className="text-sm font-medium text-slate-800">
-                                    {ACTION_LABELS[action] || action}
+                                    {permissionLabel(permission)}
                                   </p>
                                   <p className="mt-0.5 text-xs text-slate-400">
                                     {permission.permission_code}
@@ -1018,7 +1034,7 @@ export default function StaffManagementPage() {
                                     togglePermission(permission.id)
                                   }
                                   className="sr-only"
-                                  aria-label={`${ACTION_LABELS[action] || action} ${module.name}`}
+                                  aria-label={`${permissionLabel(permission)} (${module.name})`}
                                 />
                               </label>
                             );

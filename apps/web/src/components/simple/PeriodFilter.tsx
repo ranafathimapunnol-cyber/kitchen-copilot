@@ -5,10 +5,14 @@ import { TextInput } from "@/components/ui/Field";
 import SegmentedControl from "@/components/ui/SegmentedControl";
 
 /** This month / Last month / Last 7 days / Last 3 months / Custom range. */
-export default function PeriodFilter({ value, onChange }: { value: PeriodValue; onChange: (v: PeriodValue) => void }) {
+export default function PeriodFilter({ value, onChange, options = PERIODS }: {
+  value: PeriodValue; onChange: (v: PeriodValue) => void;
+  /** The presets to offer; the dashboard adds Today and Last 30 days. */
+  options?: { value: PeriodKey; label: string }[];
+}) {
   return (
-    <div className="flex flex-wrap items-end gap-3">
-      <SegmentedControl<PeriodKey> label="Period" value={value.period} options={PERIODS}
+    <div className="flex min-w-0 max-w-full flex-wrap items-end gap-3">
+      <SegmentedControl<PeriodKey> label="Period" value={value.period} options={options}
         onChange={(period) => onChange({ ...value, period })} />
       {value.period === "custom" && (
         <div className="flex flex-wrap items-center gap-2">

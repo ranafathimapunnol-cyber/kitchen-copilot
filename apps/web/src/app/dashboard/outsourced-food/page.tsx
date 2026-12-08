@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { CalendarDays, ChartColumn, Plus, Soup, X } from "lucide-react";
+import { CalendarDays, ChartColumn, ListChecks, Plus, Soup, X } from "lucide-react";
 
 import { api } from "@/lib/api/client";
 import { OUTSOURCED_OPTIONS_ENDPOINT, OUTSOURCED_ORDERS_ENDPOINT } from "@/lib/api/endpoints";
@@ -19,6 +19,7 @@ import { errorMessage, formatDay, formatRupees } from "@/lib/payments";
 import { useAuthorization } from "@/components/layout/AuthorizationContext";
 import { OutsourcedReceivingBadge, OutsourcedStatusBadge } from "@/components/outsourced/OutsourcedBadges";
 import Button from "@/components/ui/Button";
+import OutsourcedItemsManager from "@/components/outsourced/OutsourcedItemsManager";
 import { Card } from "@/components/ui/Card";
 import { Field, SelectInput, TextInput } from "@/components/ui/Field";
 import PageHeader from "@/components/ui/PageHeader";
@@ -26,6 +27,7 @@ import Pagination from "@/components/ui/Pagination";
 import SearchSelect from "@/components/ui/SearchSelect";
 import SegmentedControl from "@/components/ui/SegmentedControl";
 import { EmptyState, ErrorState, TableSkeleton } from "@/components/ui/States";
+import { SESSION_ROWS, sessionKeyOf } from "@/lib/weeklyMenu";
 import { TBody, TD, TH, THead, TR, Table } from "@/components/ui/Table";
 
 type Scope = "ALL" | OutsourcedStatus;
@@ -47,6 +49,7 @@ export default function OutsourcedOrdersPage() {
   const [error, setError] = useState("");
   const [loadedKey, setLoadedKey] = useState("");
   const [options, setOptions] = useState<OutsourcedOptions | null>(null);
+  const [managingItems, setManagingItems] = useState(false);
 
   const filtersInvalid = Boolean(filters.dateFrom && filters.dateTo) && filters.dateFrom > filters.dateTo;
   const params = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
@@ -95,13 +98,15 @@ export default function OutsourcedOrdersPage() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [reloadKey]);
 
   function update<K extends keyof Filters>(key: K, value: Filters[K]) {
     setFilters((current) => ({ ...current, [key]: value }));
     setPage(1);
   }
 
+  // Breakfast, Lunch, Snacks and Dinner tabs over the campus's own meal sessions (4 Dec 2026).
+  const sessionTab = (filters.sessionId && sessionKeyOf(options?.meal_sessions.find((m) => String(m.id) === filters.sessionId)?.name)) || "";
   const filtered = filters.scope !== "ALL" || Boolean(filters.sessionId || filters.supplierId || filters.itemId || filters.dateFrom || filters.dateTo);
   const counts = data?.status_counts;
   const allCount = counts ? ORDER_STATUSES.reduce((sum, status) => sum + counts[status], 0) : undefined;
@@ -111,9 +116,9 @@ export default function OutsourcedOrdersPage() {
   return (
     <div className="space-y-6 pb-6">
       <PageHeader
-        eyebrow="Operations"
+        eyebrow="Menu"
         icon={Soup}
-        title="Outsourced food"
+        title="Outsourced Food"
         description="Ready-made food ordered for a meal: what was ordered, delivered, rejected and accepted. Accepted food is added to the meal record of the same date and meal session; it never enters ingredient stock."
         actions={
           <div className="flex flex-wrap gap-2">
@@ -125,11 +130,22 @@ export default function OutsourcedOrdersPage() {
               Report
             </Link>
             {canCreate && (
+              <Button variant="secondary" icon={<ListChecks size={15} aria-hidden />} onClick={() => setManagingItems(true)}>
+                Manage items
+              </Button>
+            )}
+            {canCreate && (
               <Button icon={<Plus size={15} aria-hidden />} onClick={newOrder}>New outsourced order</Button>
             )}
           </div>
         }
       />
+      {options && (
+        <SegmentedControl<string> label="Meal session" value={sessionTab}
+          onChange={(key) => { const id = key ? options.meal_sessions.find((m) => sessionKeyOf(m.name) === key)?.id : undefined; update("sessionId", id ? String(id) : ""); }}
+          options={[{ value: "", label: "All sessions" }, ...SESSION_ROWS.filter((r) => options.meal_sessions.some((m) => sessionKeyOf(m.name) === r.value))
+            .map((r) => ({ value: r.value, label: r.label }))]} />
+      )}
 
       <Card>
         <div className="space-y-4 border-b border-slate-100 p-5">
@@ -256,6 +272,9 @@ export default function OutsourcedOrdersPage() {
           </div>
         )}
       </Card>
+      {managingItems && (
+        <OutsourcedItemsManager onClose={() => setManagingItems(false)} onChanged={() => setReloadKey((key) => key + 1)} />
+      )}
     </div>
   );
 }

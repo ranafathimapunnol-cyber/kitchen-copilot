@@ -85,18 +85,10 @@ def meals(db: Session, campus_id: int, today: date) -> dict:
 
 
 def planning(db: Session, campus_id: int, today: date) -> dict:
-    from app.models.planning import MealPlan, PortionStandard
+    """Portion standards only: meal plans were removed (4 Dec 2026)."""
+    from app.models.planning import PortionStandard
 
-    sessions = dict(db.query(MealSession.id, MealSession.name).filter(MealSession.campus_id == campus_id))
-    upcoming = (db.query(MealPlan).filter(MealPlan.campus_id == campus_id, MealPlan.status != "CANCELLED",
-                                          MealPlan.plan_date >= today, MealPlan.plan_date <= today + timedelta(days=7))
-                .order_by(MealPlan.plan_date, MealPlan.meal_session_id).limit(8).all())
     return {
-        "upcoming": [{"id": p.id, "plan_number": p.plan_number, "plan_date": p.plan_date, "status": p.status,
-                      "meal_session_name": sessions.get(p.meal_session_id), "expected_headcount": p.expected_headcount}
-                     for p in upcoming],
-        "draft_plans": db.query(func.count(MealPlan.id)).filter(MealPlan.campus_id == campus_id,
-                                                                MealPlan.status == "DRAFT").scalar() or 0,
         "draft_standards": db.query(func.count(PortionStandard.id)).filter(
             PortionStandard.campus_id == campus_id, PortionStandard.status == "DRAFT").scalar() or 0,
         "approved_standards": db.query(func.count(PortionStandard.id)).filter(

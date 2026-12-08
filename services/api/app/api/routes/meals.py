@@ -68,6 +68,53 @@ CLASS_LABELS = {"RETAINED": "retained", "RETURNED_TO_SUPPLIER": "returned to sup
 
 managers = require_roles(UserRole.ADMIN, UserRole.KITCHEN_MANAGER)
 
+# The four fixed sessions the headcount form offers (1 Dec 2026). Each maps to
+# the campus's own meal_sessions row: an active row whose name matches one of
+# the aliases (case-insensitive), the first alias preferred. A campus with no
+# matching row gets one named after the label on first use; a campus whose
+# only matching rows were deactivated is refused, not silently reactivated.
+MealSessionKey = Literal["BREAKFAST", "LUNCH", "SNACKS", "DINNER"]
+STANDARD_SESSIONS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "BREAKFAST": ("Breakfast", ("breakfast",)),
+    "LUNCH": ("Lunch", ("lunch",)),
+    "SNACKS": ("Snacks", ("snacks", "snack", "evening snack", "evening snacks")),
+    "DINNER": ("Dinner", ("dinner",)),
+}
+
+
+def find_standard_session(db: Session, campus_id: int, key: str) -> tuple[MealSession | None, bool]:
+    """(the active session for this key, whether any matching row exists at all). Read only."""
+    _label, aliases = STANDARD_SESSIONS[key]
+    rows = (db.query(MealSession)
+            .filter(MealSession.campus_id == campus_id, func.lower(func.trim(MealSession.name)).in_(aliases))
+            .order_by(MealSession.id).all())
+    active = [r for r in rows if r.is_active]
+    active.sort(key=lambda r: aliases.index(r.name.strip().lower()))
+    return (active[0] if active else None), bool(rows)
+
+
+def resolve_standard_session(db: Session, user: User, key: str) -> MealSession:
+    session, exists = find_standard_session(db, user.campus_id, key)
+    if session:
+        return session
+    label = STANDARD_SESSIONS[key][0]
+    if exists:
+        raise HTTPException(status_code=422, detail=(
+            f"The {label} meal session has been deactivated for this campus. Ask an Admin to reactivate it."))
+    # Called before anything else is written in the request, so a lost race
+    # (another user creating the same row) can roll back the whole transaction.
+    try:
+        session = MealSession(campus_id=user.campus_id, name=label, is_active=True)
+        db.add(session)
+        db.flush()
+        record_audit(db, user, "CREATE", "MEAL_SESSION", session.id, {"name": label, "source": "headcount form"})
+    except IntegrityError:
+        db.rollback()
+        session, _ = find_standard_session(db, user.campus_id, key)
+        if not session:
+            raise HTTPException(status_code=409, detail=f"The {label} meal session could not be set up. Try again.")
+    return session
+
 
 def form_user(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> User:
     """The meal forms: anyone who may record or edit a meal."""
@@ -91,8 +138,16 @@ class ExpectedCounts(BaseModel):
 
 class MealCreate(ExpectedCounts):
     meal_date: date
-    meal_session_id: int = Field(gt=0)
+    # Either a configured session's id, or one of the four fixed sessions.
+    meal_session_id: int | None = Field(default=None, gt=0)
+    meal_session: MealSessionKey | None = None
     remarks: str | None = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def one_session(self):
+        if (self.meal_session_id is None) == (self.meal_session is None):
+            raise ValueError("Choose the meal session.")
+        return self
 
 
 class MealUpdate(ExpectedCounts):
@@ -350,12 +405,6 @@ def outsourced():
     return module
 
 
-def planning_for_record(db: Session, user: User, record: MealRecord):
-    from app.api.routes.planning import planning_for_record as panel  # avoids a circular import
-
-    return panel(db, user, record)
-
-
 def record_detail(db: Session, user: User, record: MealRecord) -> dict:
     dishes = dishes_of(db, record.id)
     leftovers = leftovers_of(db, [d.id for d in dishes])
@@ -443,16 +492,13 @@ def record_detail(db: Session, user: User, record: MealRecord) -> dict:
         "linked_issues": issue_rows,
         "usage": usage_rows,
         "usage_changes_since_closing": usage_changes(record, usage_rows),
-        # Stage 6: the plan of the exact date and session, and plan vs actual
-        # (MEAL02 criterion 4, PLAN08), for ADMIN and KITCHEN_MANAGER only;
-        # None for anyone else.
-        "planning": planning_for_record(db, user, record),
     }
 
 
 # ============================================================
 # FORM OPTIONS AND LISTS
 # ============================================================
+
 
 @router.get("/options")
 def meal_form_options(db: Session = Depends(get_db), user: User = Depends(form_user)):
@@ -468,6 +514,71 @@ def meal_form_options(db: Session = Depends(get_db), user: User = Depends(form_u
             Menu.campus_id == campus_id, Menu.is_active.is_(True)).order_by(func.lower(Menu.name))],
         "units": [{"id": u.id, "name": u.name, "symbol": u.symbol, "dimension": u.dimension} for u in db.query(Unit).filter(
             Unit.campus_id == campus_id, Unit.is_active.is_(True)).order_by(Unit.name)],
+    }
+
+
+@router.get("/mock-headcount")
+def get_mock_headcount(
+    meal_date: date = Query(...),
+    meal_session_id: int | None = Query(default=None, gt=0),
+    meal_session: MealSessionKey | None = Query(default=None),
+    db: Session = Depends(get_db),
+    user: User = Depends(form_user),
+):
+    """
+    Return deterministic demonstration headcount values.
+
+    The endpoint is campus-scoped and read-only. It does not create or
+    update meal records. Replace this provider with the real ERP adapter
+    when the ERP API contract is available.
+    """
+    check_date_window(meal_date)
+    if (meal_session_id is None) == (meal_session is None):
+        raise HTTPException(status_code=422, detail="Choose the meal session.")
+
+    if meal_session:
+        # Read only: a fixed session not yet set up for the campus still gets
+        # sample values; the row is created only when a record is saved.
+        session, exists = find_standard_session(db, user.campus_id, meal_session)
+        if not session and exists:
+            raise HTTPException(status_code=404, detail="Active meal session not found for this campus.")
+        session_ref = session.id if session else list(STANDARD_SESSIONS).index(meal_session) + 1
+        session_id, session_name = (session.id, session.name) if session else (None, STANDARD_SESSIONS[meal_session][0])
+    else:
+        session = db.query(MealSession).filter(
+            MealSession.id == meal_session_id,
+            MealSession.campus_id == user.campus_id,
+            MealSession.is_active.is_(True),
+        ).first()
+        if not session:
+            raise HTTPException(
+                status_code=404,
+                detail="Active meal session not found for this campus.",
+            )
+        session_ref, session_id, session_name = session.id, session.id, session.name
+
+    # Stable sample values for the same campus, date and session.
+    seed = (
+        user.campus_id * 1_000_003
+        + meal_date.toordinal() * 97
+        + session_ref * 7_919
+    )
+
+    students = 350 + seed % 151
+    staff = 20 + (seed // 7) % 31
+    guests = (seed // 13) % 16
+
+    return {
+        "source": "MOCK",
+        "label": "Mock ERP data — demonstration only",
+        "meal_date": meal_date.isoformat(),
+        "meal_session_id": session_id,
+        "meal_session_name": session_name,
+        "meal_session": meal_session,
+        "expected_students": students,
+        "expected_staff": staff,
+        "expected_guests": guests,
+        "expected_total": students + staff + guests,
     }
 
 
@@ -512,6 +623,11 @@ def list_meal_records(
         "items": [{
             "id": r.id, "meal_date": r.meal_date.isoformat(), "meal_session_name": sessions.get(r.meal_session_id),
             "status": r.status, "expected_total": total_of(r, "expected"), "actual_total": total_of(r, "actual"),
+            # Headcount page (1 Dec 2026): the counts behind the totals, read-only.
+            "meal_session_id": r.meal_session_id,
+            "expected_students": r.expected_students, "expected_staff": r.expected_staff,
+            "expected_guests": r.expected_guests, "actual_students": r.actual_students,
+            "actual_staff": r.actual_staff, "actual_guests": r.actual_guests,
             "dish_count": dish_counts.get(r.id, 0), "created_by_name": names.get(r.created_by),
             "closed_by_name": names.get(r.closed_by), "closed_at": utc_iso(r.closed_at) if r.closed_at else None,
             "reopen_count": r.reopen_count,
@@ -560,10 +676,13 @@ def open_retained_food(
 def create_meal_record(payload: MealCreate, db: Session = Depends(get_db),
                        user: User = Depends(require_permission("meal.create"))):
     check_date_window(payload.meal_date)
-    session = db.query(MealSession).filter(MealSession.id == payload.meal_session_id,
-                                           MealSession.campus_id == user.campus_id).first()
-    if not session or not session.is_active:
-        raise HTTPException(status_code=422, detail="Choose an active meal session.")
+    if payload.meal_session:
+        session = resolve_standard_session(db, user, payload.meal_session)
+    else:
+        session = db.query(MealSession).filter(MealSession.id == payload.meal_session_id,
+                                               MealSession.campus_id == user.campus_id).first()
+        if not session or not session.is_active:
+            raise HTTPException(status_code=422, detail="Choose an active meal session.")
     # Serialises with confirming an outsourced delivery for this session, so
     # food confirmed at the same moment is never left waiting (Stage 8a).
     outsourced().lock_session(db, user.campus_id, session.id)

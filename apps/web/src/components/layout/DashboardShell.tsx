@@ -1,15 +1,16 @@
 "use client";
 
+import BrandMark from "@/components/brand/BrandMark";
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
   Bell,
   CalendarDays,
-  ChefHat,
   ChevronDown,
   ChevronRight,
   Loader2,
+  ListTodo,
   LogOut,
   Menu,
   Search,
@@ -19,7 +20,7 @@ import {
 import CommandPalette from "./CommandPalette";
 import CopilotDock from "@/components/copilot/CopilotDock";
 import CopilotProvider from "@/components/copilot/CopilotProvider";
-import Sidebar from "./Sidebar";
+import Sidebar, { visibleNavGroups } from "./Sidebar";
 import { CurrentUserContext } from "./CurrentUser";
 import {
   AuthorizationProvider,
@@ -31,8 +32,12 @@ import { cn } from "@/components/ui/cn";
 import { useAuth } from "@/hooks/useAuth";
 import { canAccessPath, homePath } from "@/lib/auth/permissions";
 import { attentionItems, canReadDashboard } from "@/lib/dashboard";
-import { findNavEntry, formatRole } from "@/lib/navigation";
+import { findNavEntry, formatRole, isActivePath, type NavGroup } from "@/lib/navigation";
 import { clearOverviewCache, useOverview } from "@/lib/useOverview";
+import { useNotifications } from "@/lib/useNotifications";
+import { newTaskMessage, taskBadge, useTaskSummary } from "@/lib/useTaskSummary";
+import { notificationSource } from "@/lib/tasks";
+import { alertAccess } from "@/lib/ops";
 import type { User } from "@/types";
 
 const COLLAPSE_KEY = "kc.sidebar.collapsed";
@@ -40,9 +45,7 @@ const COLLAPSE_KEY = "kc.sidebar.collapsed";
 function LoadingWorkspace() {
   return (
     <div className="flex min-h-screen flex-col items-center justify-center gap-5 bg-slate-50">
-      <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-brand-500 to-brand-700 text-white shadow-raised">
-        <ChefHat size={23} aria-hidden />
-      </div>
+      <BrandMark className="h-12 w-12 shadow-raised rounded-[12px]" />
       <div role="status" className="flex items-center gap-2.5 text-sm text-slate-500">
         <Loader2 size={16} className="animate-spin text-brand-600" aria-hidden />
         Preparing your workspace…
@@ -95,7 +98,14 @@ function Notifications({ role, permissions }: { role: string; permissions: strin
   const items = data
     ? attentionItems(data).filter((item) => canAccessPath(role, item.href, permissions))
     : [];
-  const total = items.reduce((sum, item) => sum + item.count, 0);
+  // Own notifications: ADMIN and KITCHEN_MANAGER always, STAFF with
+  // notification.read (migration f6b2d8e4a1c9); without it, STAFF still get
+  // their own task notifications (3 Dec 2026). The API checks the same.
+  const noteAccess = alertAccess(role, permissions);
+  const source = notificationSource(noteAccess.viewNotifications, noteAccess.markRead);
+  const notes = useNotifications(role !== "SUPER_ADMIN", source.base);
+  const unread = notes.data?.unread ?? 0;
+  const total = items.reduce((sum, item) => sum + item.count, 0) + unread;
 
   return (
     <div ref={ref} className="relative">
@@ -117,6 +127,38 @@ function Notifications({ role, permissions }: { role: string; permissions: strin
 
       {open && (
         <div className={popoverPanel} role="dialog" aria-label="Notifications">
+          {notes.data && notes.data.items.length > 0 && (
+            <div className="border-b border-slate-100">
+              <div className="flex items-center justify-between px-4 pt-3 pb-1">
+                <p className="text-sm font-semibold text-slate-900">For you</p>
+                {unread > 0 && source.canMarkRead && <button type="button" className="text-xs font-medium text-brand-700 hover:underline" onClick={() => void notes.markAll()}>Mark all read</button>}
+              </div>
+              <ul className="max-h-64 overflow-y-auto py-1">
+                {notes.data.items.map((n) => (
+                  <li key={n.id}>
+                    <Link href={n.link && canAccessPath(role, n.link, permissions) ? n.link : "/dashboard"}
+                      onClick={() => { setOpen(false); if (!n.read && source.canMarkRead) void notes.markRead(n.id); }}
+                      className="flex gap-2.5 px-4 py-2 transition-colors hover:bg-brand-50/60">
+                      <span className={cn("mt-1.5 h-2 w-2 shrink-0 rounded-full", n.read ? "bg-transparent" : "bg-brand-600")} aria-hidden />
+                      <span className="min-w-0">
+                        <span className={cn("block text-sm", n.read ? "text-slate-600" : "font-medium text-slate-900")}>{n.title}</span>
+                        <span className="block truncate text-xs text-slate-500">{n.body}</span>
+                      </span>
+                      <span className="sr-only">{n.read ? "read" : "unread"}</span>
+                    </Link>
+                    {n.requires_ack && source.canMarkRead && (
+                      <div className="flex justify-end px-4 pb-2">
+                        {n.acknowledged_at
+                          ? <span className="text-[11px] text-emerald-700">Acknowledged</span>
+                          : <button type="button" className="rounded-md bg-brand-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-brand-700"
+                            onClick={() => void notes.acknowledge(n.id)}>Acknowledge</button>}
+                      </div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           <div className="flex items-center justify-between border-b border-slate-100 px-4 py-3">
             <p className="text-sm font-semibold text-slate-900">Needs attention</p>
             {total > 0 && <span className="text-xs text-slate-500">{total} waiting</span>}
@@ -252,6 +294,16 @@ function DashboardWorkspace({
   const { permissions, loading: permissionsLoading } = useAuthorization();
 
   const allowed = canAccessPath(user.role, pathname, permissions);
+  // Own tasks (3 Dec 2026): the sidebar count and the new-task banner on every page.
+  const taskSummary = useTaskSummary(user.role !== "SUPER_ADMIN");
+  // The section this page belongs to, with the sub-pages this viewer may open.
+  const section = visibleNavGroups(user.role, permissions).find(
+    (group) => group.items.length > 1 && group.items.some((item) => isActivePath(pathname, item.href)));
+  const newTasks = newTaskMessage(taskSummary);
+  // Kitchen Copilot full screen fills the viewport (4 Dec 2026).
+  const fullHeight = pathname === "/dashboard/copilot";
+  // Counts beside a section in the sidebar and beside its page tab.
+  const navBadges: Record<string, number> = { "/dashboard/tasks": taskBadge(taskSummary), "/dashboard/system-tasks": taskSummary?.system_open ?? 0 };
 
   useEffect(() => {
     if (!permissionsLoading && !allowed) {
@@ -344,6 +396,7 @@ function DashboardWorkspace({
         collapsed={collapsed}
         onToggleCollapsed={toggleCollapsed}
         onClose={() => setMobileOpen(false)}
+        badges={navBadges}
       />
 
       <div
@@ -371,13 +424,13 @@ function DashboardWorkspace({
                   <li>
                     <Link href={homePath(user.role)} className="hover:text-slate-800">Home</Link>
                   </li>
-                  {current && current.group.label !== "Overview" && (
+                  {current && current.group.items.length > 1 && (
                     <li className="flex items-center gap-1">
                       <ChevronRight size={12} aria-hidden className="text-slate-300" />
                       {current.group.label}
                     </li>
                   )}
-                  {current && (isDetail || current.group.label === "Overview") && current.item.href !== "/dashboard" && (
+                  {current && (isDetail || current.group.items.length === 1) && current.item.href !== "/dashboard" && (
                     <li className="flex min-w-0 items-center gap-1">
                       <ChevronRight size={12} aria-hidden className="text-slate-300" />
                       {isDetail ? (
@@ -420,8 +473,29 @@ function DashboardWorkspace({
         <main
           id="main-content"
           tabIndex={-1}
-          className="mx-auto w-full max-w-[1480px] min-w-0 flex-1 px-4 pt-6 pb-28 focus:outline-none sm:px-6 lg:px-10 lg:pt-9 print:max-w-none print:p-0"
+          data-full-height={fullHeight || undefined}
+          className={cn("mx-auto w-full max-w-[1480px] min-w-0 px-4 focus:outline-none sm:px-6 lg:px-10 print:max-w-none print:p-0",
+            // Full-screen Kitchen Copilot: exactly the viewport under the
+            // 68px header, no space kept for the floating Copilot button
+            // (hidden on that page); the page itself places the scrolling.
+            fullHeight
+              ? "flex h-[calc(100dvh-68px)] flex-none flex-col overflow-y-auto pt-3 pb-3 lg:pt-4 lg:pb-4"
+              : "flex-1 pt-6 pb-28 lg:pt-9")}
         >
+          {newTasks && !pathname.startsWith("/dashboard/tasks") && (
+            <div role="status" data-new-task-banner
+              className={cn(fullHeight ? "mb-3" : "mb-6",
+                "flex shrink-0 flex-col gap-3 rounded-2xl border border-brand-200 bg-brand-50/70 px-4 py-3 sm:flex-row sm:items-center sm:justify-between print:hidden")}>
+              <p className="flex min-w-0 items-start gap-2.5 text-sm text-slate-800">
+                <ListTodo size={17} aria-hidden className="mt-0.5 shrink-0 text-brand-700" />
+                <span className="min-w-0">{newTasks}</span>
+              </p>
+              <Link href="/dashboard/tasks" className="shrink-0 rounded-lg bg-white px-3 py-1.5 text-sm font-medium text-brand-800 ring-1 ring-brand-200 ring-inset hover:bg-brand-50">
+                View tasks
+              </Link>
+            </div>
+          )}
+          {section && <SectionNav group={section} pathname={pathname} badges={navBadges} />}
           {children}
         </main>
       </div>
@@ -465,5 +539,41 @@ export default function DashboardShell({
         </CurrentUserContext.Provider>
       </ToastProvider>
     </AuthorizationProvider>
+  );
+}
+
+
+/** The current section's pages, as tabs above every page of the section. */
+function SectionNav({ group, pathname, badges }: { group: NavGroup; pathname: string; badges: Record<string, number> }) {
+  const main = group.items.filter((item) => !item.secondary);
+  const extra = group.items.filter((item) => item.secondary);
+  const tab = (item: NavGroup["items"][number]) => {
+    const active = isActivePath(pathname, item.href);
+    const Icon = item.icon;
+    return (
+      <Link key={item.href} href={item.href} aria-current={active ? "page" : undefined}
+        className={cn("inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-3 text-[13px] whitespace-nowrap transition-all",
+          active
+            ? "bg-slate-900 font-semibold text-white shadow-sm"
+            : "font-medium text-slate-600 hover:bg-white hover:text-slate-900 hover:shadow-xs")}>
+        <Icon size={14} aria-hidden className={active ? "text-brand-300" : "text-slate-400"} />
+        {item.label}
+        {(badges[item.href] ?? 0) > 0 && (
+          <span data-tab-badge aria-label={`${badges[item.href]} new`}
+            className={cn("flex h-[16px] min-w-[16px] items-center justify-center rounded-full px-1 text-[10px] leading-none font-semibold",
+              active ? "bg-brand-300 text-slate-900" : "bg-brand-600 text-white")}>
+            {badges[item.href] > 99 ? "99+" : badges[item.href]}
+          </span>
+        )}
+      </Link>
+    );
+  };
+  return (
+    <nav aria-label={`${group.label} pages`} data-section-nav={group.label}
+      className="-mt-2 mb-6 flex w-fit max-w-full items-center gap-1 overflow-x-auto rounded-xl border border-slate-200/80 bg-slate-100/70 p-1 print:hidden">
+      {main.map(tab)}
+      {extra.length > 0 && <span aria-hidden className="mx-1 h-5 w-px shrink-0 bg-slate-300" />}
+      {extra.map(tab)}
+    </nav>
   );
 }

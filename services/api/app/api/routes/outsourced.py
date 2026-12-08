@@ -50,7 +50,7 @@ from app.core.clock import campus_today, utc_iso
 from app.db.session import get_db
 from app.models.audit_log import AuditLog
 from app.models.campus import Campus
-from app.models.master_data import Item, MealSession, Supplier, Unit
+from app.models.master_data import Category, Item, MealSession, Supplier, Unit
 from app.models.meals import LEFTOVER_CLASSES, MealDish, MealLeftover, MealRecord
 from app.models.outsourced import (
     OutsourcedDelivery, OutsourcedDeliveryLine, OutsourcedOrder, OutsourcedOrderLine,
@@ -735,12 +735,143 @@ def order_detail(db: Session, user: User, order: OutsourcedOrder) -> dict:
 # OPTIONS AND LIST
 # ============================================================
 
+# ============================================================
+# OUTSOURCED FOOD ITEMS (5 Dec 2026)
+# Items of kind OUTSOURCED in the campus item list: bought ready-made for a
+# meal, never stocked. Managed by ADMIN / KITCHEN_MANAGER with
+# outsourced_food.create (the same people who may set an item's kind).
+# ============================================================
+
+def can_manage_items(db: Session, user: User) -> bool:
+    return is_manager(user) and user_has_permission(db, user, "outsourced_food.create")
+
+
+def outsourced_item_out(item: Item, units: dict, categories: dict, costs: bool) -> dict:
+    unit = units.get(item.standard_unit_id)
+    return {"id": item.id, "name": item.name, "is_active": item.is_active is not False,
+            "standard_unit_id": item.standard_unit_id, "standard_unit_symbol": unit.symbol if unit else None,
+            "category_id": item.category_id, "category_name": categories.get(item.category_id),
+            "description": item.description, "default_supplier_id": item.default_supplier_id,
+            "default_unit_price": (format(Decimal(str(item.default_unit_price)), "f")
+                                   if costs and item.default_unit_price is not None else None)}
+
+
+class OutsourcedItemInput(BaseModel):
+    name: str = Field(min_length=1, max_length=150)
+    category_id: int = Field(gt=0)
+    unit_id: int = Field(gt=0)
+    description: str | None = Field(default=None, max_length=500)
+    default_supplier_id: int | None = Field(default=None, gt=0)
+    default_unit_price: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=4)
+    is_active: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def tidy_name(cls, value: str) -> str:
+        value = " ".join(value.split())
+        if not value:
+            raise ValueError("Enter the item name.")
+        return value
+
+    @field_validator("description")
+    @classmethod
+    def tidy_description(cls, value: str | None) -> str | None:
+        value = " ".join((value or "").split())
+        return value or None
+
+
+def checked_item_fields(db: Session, user: User, payload: OutsourcedItemInput, own_id: int | None = None):
+    campus_id = user.campus_id
+    category = db.query(Category).filter(Category.id == payload.category_id, Category.campus_id == campus_id).first()
+    if category is None or (category.is_active is False and own_id is None):
+        raise HTTPException(status_code=422, detail="Choose an active category.")
+    unit = db.query(Unit).filter(Unit.id == payload.unit_id, Unit.campus_id == campus_id).first()
+    if unit is None or (unit.is_active is False and own_id is None):
+        raise HTTPException(status_code=422, detail="Choose an active unit.")
+    if payload.default_supplier_id is not None and not db.query(Supplier.id).filter(
+            Supplier.id == payload.default_supplier_id, Supplier.campus_id == campus_id).first():
+        raise HTTPException(status_code=422, detail="Choose a supplier of this campus.")
+    if payload.default_unit_price is not None and not sees_costs(db, user):
+        raise HTTPException(status_code=403, detail="Only people who can see supplier costs can set a default price.")
+    clash = db.query(Item.id).filter(Item.campus_id == campus_id, func.lower(Item.name) == payload.name.lower())
+    if own_id is not None:
+        clash = clash.filter(Item.id != own_id)
+    if clash.first():
+        raise HTTPException(status_code=409, detail=f"An item named \u201c{payload.name}\u201d already exists on this campus.")
+    return unit
+
+
+def item_options_out(db: Session, user: User, item: Item) -> dict:
+    units = {u.id: u for u in db.query(Unit).filter(Unit.campus_id == user.campus_id)}
+    categories = dict(db.query(Category.id, Category.name).filter(Category.campus_id == user.campus_id))
+    return outsourced_item_out(item, units, categories, sees_costs(db, user))
+
+
+@orders_router.post("/items", status_code=status.HTTP_201_CREATED)
+def create_outsourced_item(payload: OutsourcedItemInput, db: Session = Depends(get_db),
+                           user: User = Depends(require_permission("outsourced_food.read"))):
+    """A new outsourced food item. It is only a name to order by: no stock
+    is created and it never appears as stock on hand."""
+    if not can_manage_items(db, user):
+        raise HTTPException(status_code=403, detail="Only Admins and Kitchen Managers can add outsourced items.")
+    unit = checked_item_fields(db, user, payload)
+    item = Item(campus_id=user.campus_id, name=payload.name, category_id=payload.category_id,
+                standard_unit_id=unit.id, minimum_stock=0, description=payload.description,
+                is_active=payload.is_active, item_kind="OUTSOURCED", default_supplier_id=payload.default_supplier_id,
+                default_unit_price=payload.default_unit_price)
+    db.add(item)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="An item with this name already exists on this campus.")
+    record_audit(db, user, "CREATE", "ITEM", item.id,
+                 redact({"name": item.name, "item_kind": "OUTSOURCED", "unit": unit.symbol,
+                         "default_supplier_id": item.default_supplier_id,
+                         "default_unit_price": str(item.default_unit_price)
+                         if item.default_unit_price is not None else None}))
+    db.commit()
+    return item_options_out(db, user, item)
+
+
+@orders_router.put("/items/{item_id}")
+def update_outsourced_item(item_id: int, payload: OutsourcedItemInput, db: Session = Depends(get_db),
+                           user: User = Depends(require_permission("outsourced_food.read"))):
+    if not can_manage_items(db, user):
+        raise HTTPException(status_code=403, detail="Only Admins and Kitchen Managers can change outsourced items.")
+    item = (db.query(Item).filter(Item.id == item_id, Item.campus_id == user.campus_id,
+                                  Item.item_kind == "OUTSOURCED").with_for_update().first())
+    if item is None:
+        raise HTTPException(status_code=404, detail="Outsourced item not found")
+    unit = checked_item_fields(db, user, payload, own_id=item.id)
+    used = db.query(OutsourcedOrderLine.id).filter(OutsourcedOrderLine.campus_id == user.campus_id,
+                                                   OutsourcedOrderLine.item_id == item.id).first() is not None
+    if used and unit.id != item.standard_unit_id:
+        raise HTTPException(status_code=409, detail="This item is already on orders, so its unit cannot change.")
+    before = {"name": item.name, "category_id": item.category_id, "unit_id": item.standard_unit_id,
+              "is_active": item.is_active, "default_supplier_id": item.default_supplier_id}
+    item.name, item.category_id, item.standard_unit_id = payload.name, payload.category_id, unit.id
+    item.description, item.is_active = payload.description, payload.is_active
+    item.default_supplier_id = payload.default_supplier_id
+    if sees_costs(db, user):
+        item.default_unit_price = payload.default_unit_price
+    record_audit(db, user, "UPDATE", "ITEM", item.id,
+                 {"before": before, "after": {"name": item.name, "category_id": item.category_id,
+                                              "unit_id": item.standard_unit_id, "is_active": item.is_active,
+                                              "default_supplier_id": item.default_supplier_id}})
+    db.commit()
+    return item_options_out(db, user, item)
+
+
 @orders_router.get("/options")
 def outsourced_options(db: Session = Depends(get_db), user: User = Depends(require_permission("outsourced_food.read"))):
     """Sessions, suppliers, OUTSOURCED items and units for the forms and
     filters, so the screens need no master-data permission."""
     campus_id = user.campus_id
     units = {u.id: u for u in db.query(Unit).filter(Unit.campus_id == campus_id)}
+    categories = dict(db.query(Category.id, Category.name).filter(Category.campus_id == campus_id,
+                                                                  Category.is_active.is_not(False)))
+    costs = sees_costs(db, user)
     return {
         "today": campus_today().isoformat(),
         "latest_meal_date": (campus_today() + timedelta(days=ORDER_AHEAD_DAYS)).isoformat(),
@@ -748,10 +879,12 @@ def outsourced_options(db: Session = Depends(get_db), user: User = Depends(requi
             MealSession.campus_id == campus_id).order_by(MealSession.id)],
         "suppliers": [{"id": s.id, "name": s.name, "is_active": s.is_active} for s in db.query(Supplier).filter(
             Supplier.campus_id == campus_id).order_by(func.lower(Supplier.name))],
-        "items": [{"id": i.id, "name": i.name, "is_active": i.is_active, "standard_unit_id": i.standard_unit_id,
-                   "standard_unit_symbol": units[i.standard_unit_id].symbol if i.standard_unit_id in units else None}
+        "items": [outsourced_item_out(i, units, categories, costs)
                   for i in db.query(Item).filter(Item.campus_id == campus_id, Item.item_kind == "OUTSOURCED")
                   .order_by(func.lower(Item.name))],
+        "categories": [{"id": c_id, "name": name} for c_id, name in sorted(
+            categories.items(), key=lambda pair: pair[1].lower())],
+        "can_manage_items": can_manage_items(db, user),
         "units": [{"id": u.id, "name": u.name, "symbol": u.symbol} for u in sorted(
             (u for u in units.values() if u.is_active), key=lambda u: u.name.lower())],
         "can_manage_orders": is_manager(user) and user_has_permission(db, user, "outsourced_food.create"),

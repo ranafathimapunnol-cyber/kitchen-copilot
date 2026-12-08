@@ -1,11 +1,14 @@
 from app.api.routes import dashboard
 import hmac  # noqa: I001
+import logging
 import re
 
 from fastapi import FastAPI, Request  # type: ignore
 from fastapi.middleware.cors import CORSMiddleware  # type: ignore
 from fastapi.responses import JSONResponse # type: ignore
 from app.api.routes import waste
+from app.api.routes import automation
+from app.api.routes import daily_meals, headcount_sync, inventory_ops, kitchen_ops, operations
 from app.api.routes import password
 from app.api.routes import supplier_payments
 from app.api.routes import purchase_reports
@@ -38,18 +41,55 @@ app = FastAPI(
 )
 
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-    "http://localhost:3000",
-    "http://localhost:3001",
-],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    # Lets the web app read the file name of a report export.
-    expose_headers=["Content-Disposition"],
-)
+@app.on_event("startup")
+async def start_system_task_checks() -> None:
+    """System-generated operational tasks (M8): rechecked in the background.
+    A PostgreSQL advisory lock per campus keeps several workers from
+    checking the same campus at once; the unique index stops duplicates.
+
+    With a Celery broker (CELERY_BROKER_URL), Celery Beat runs these checks
+    and the automation tick, and this loop does not start, so the same work
+    is never scheduled twice. Without one, the API runs both itself."""
+    import asyncio
+
+    from app.services.operations import sync_all_campuses
+
+    if settings.CELERY_BROKER_URL:
+        return
+    systems_on = settings.SYSTEM_TASKS_ENABLED and settings.SYSTEM_TASK_INTERVAL_SECONDS > 0
+    automation_on = settings.AUTOMATION_ENABLED and settings.AUTOMATION_TICK_SECONDS > 0
+    if not systems_on and not automation_on:
+        return
+
+    def automation_tick(session_factory) -> None:
+        from app.services.automation.engine import tick
+
+        db = session_factory()
+        try:
+            tick(db)
+        except Exception:  # noqa: BLE001 - logged; the next tick tries again
+            db.rollback()
+            logging.getLogger(__name__).exception("Automation tick failed")
+        finally:
+            db.close()
+
+    async def loop() -> None:
+        from app.db.session import SessionLocal
+
+        await asyncio.sleep(30)
+        step = min(i for i in (settings.SYSTEM_TASK_INTERVAL_SECONDS if systems_on else 0,
+                               settings.AUTOMATION_TICK_SECONDS if automation_on else 0) if i > 0)
+        last_systems = 0.0
+        while True:
+            now = asyncio.get_running_loop().time()
+            if systems_on and settings.SYSTEM_TASKS_ENABLED and now - last_systems >= settings.SYSTEM_TASK_INTERVAL_SECONDS - 1:
+                await asyncio.to_thread(sync_all_campuses, SessionLocal)
+                last_systems = now
+            if automation_on and settings.AUTOMATION_ENABLED:
+                await asyncio.to_thread(automation_tick, SessionLocal)
+            await asyncio.sleep(step)
+
+    app.state.system_task_loop = asyncio.create_task(loop())
 
 
 @app.middleware("http")
@@ -105,6 +145,23 @@ async def limit_attachment_uploads(request: Request, call_next):
     return await call_next(request)
 
 
+# Registered after the HTTP middlewares above so it is the outermost layer:
+# their own refusals (CSRF 403, oversized upload 413) then carry the CORS
+# headers too, and the browser shows the real error instead of a CORS one.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+    "http://localhost:3000",
+    "http://localhost:3001",
+],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    # Lets the web app read the file name of a report export.
+    expose_headers=["Content-Disposition"],
+)
+
+
 @app.exception_handler(StorageNotConfigured)
 async def storage_not_configured(_request: Request, exc: StorageNotConfigured):
     return JSONResponse(status_code=503, content={"detail": str(exc)})
@@ -125,7 +182,8 @@ app.include_router(stock_counts.router)
 app.include_router(meals.router)
 app.include_router(planning.items_router)
 app.include_router(planning.standards_router)
-app.include_router(planning.plans_router)
+# Meal plans were removed from the application (owner request 4 Dec 2026);
+# their tables and history stay in the database.
 app.include_router(outsourced.orders_router)
 app.include_router(outsourced.deliveries_router)
 app.include_router(outsourced.lines_router)
@@ -141,6 +199,12 @@ app.include_router(campus_media.router)
 app.include_router(tasks.router)
 app.include_router(simple_ops.router)
 app.include_router(insights.router)
+app.include_router(inventory_ops.router)
+app.include_router(kitchen_ops.router)
+app.include_router(automation.router)
+app.include_router(daily_meals.router)
+app.include_router(headcount_sync.router)
+app.include_router(operations.router)
 app.include_router(authorization.router)
 app.include_router(waste.router)
 

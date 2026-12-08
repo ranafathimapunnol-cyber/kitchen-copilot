@@ -6,8 +6,11 @@ Approved rules:
   (STAFF_ASSIGNABLE_PERMISSIONS); anything else is rejected with 422.
 - STAFF never receive audit access, menu.create or menu.update; menus
   stay read-only.
-- Older assignments outside the whitelist are kept unchanged (and keep
-  working) when an ADMIN saves, until a separately approved cleanup.
+- Older assignments outside the whitelist are kept as history when an
+  ADMIN saves, but since 4 Dec 2026 they grant nothing: only whitelisted
+  codes are ever effective for STAFF. They are revoked one by one through
+  DELETE /api/authorization/staff/{id}/permissions/{permission_id}, which
+  marks the row inactive and writes an audit entry.
 """
 
 import pytest
@@ -43,6 +46,10 @@ EXPECTED_ASSIGNABLE = {
     "purchase_bill.create", "purchase_bill.read", "purchase_bill.update",
     "goods_receipt.create", "goods_receipt.read", "goods_receipt.update",
     "report.read", "task.read", "task.update", "copilot.read",
+    # Owner decision 1 December 2026 (migration f6b2d8e4a1c9): alerts and
+    # notifications individually; alert rules view only.
+    "alert.read", "alert.acknowledge", "alert.resolve", "alert_rule.read",
+    "notification.read", "notification.update",
 }
 
 NOT_ASSIGNABLE = [
@@ -54,6 +61,9 @@ NOT_ASSIGNABLE = [
     "purchase_order.create",
     "purchase_order.read",
     "purchase_order.update",
+    "alert_rule.create",
+    "alert_rule.update",
+    "alert_rule.delete",
 ]
 
 
@@ -301,16 +311,90 @@ def test_clearing_all_keeps_older_non_assignable_assignments(
     assert active_codes(db, staff) == {"menu.update"}
 
 
-def test_older_assignments_still_grant_access_until_cleanup(
+def test_older_out_of_policy_assignments_grant_nothing(
     client, db, setup_data, staff
 ):
-    give_legacy(db, setup_data, staff, "audit.read")
+    """4 Dec 2026: only STAFF_ASSIGNABLE_PERMISSIONS are effective for STAFF,
+    in every check (require_permission, user_has_permission, /me, the
+    dashboard and master data), whatever rows the database holds."""
+    for code in ("audit.read", "inventory.create", "inventory.update", "menu.create", "menu.update",
+                 "purchase_order.read", "dashboard.read", "inventory.read"):
+        give_legacy(db, setup_data, staff, code)
 
     authenticate_as(client, staff)
-    response = client.get("/api/authorization/me")
+    me = client.get("/api/authorization/me").json()["permissions"]
+    assert set(me) == {"dashboard.read", "inventory.read"}
 
-    assert response.status_code == 200, response.text
-    assert "audit.read" in response.json()["permissions"]
+    assert client.get("/api/audit").status_code == 403                       # require_permission
+    assert client.get("/api/audit/options").status_code == 403
+    assert client.post("/api/master/suppliers", json={"name": "Nope"}).status_code == 403
+    assert client.post("/api/simple/menus", json={"meal_type": "LUNCH", "menu_date": "2026-12-01",
+                                                  "items": ["x"]}).status_code == 403
+    overview = client.get("/api/dashboard/overview")
+    assert overview.status_code == 200 and "activity" not in overview.json()   # audit.read gives no feed
+    assert client.get("/api/master/suppliers").status_code == 200            # inventory.read still works
+
+    # The rows themselves are untouched history.
+    assert active_codes(db, staff) >= {"audit.read", "inventory.create", "inventory.update"}
+
+
+
+def test_admin_sees_older_assignments_as_not_effective(client, db, setup_data, staff):
+    give_legacy(db, setup_data, staff, "audit.read")
+    give_legacy(db, setup_data, staff, "inventory.read")
+    rows = {p["permission_code"]: p for p in client.get(f"/api/authorization/staff/{staff.id}").json()["permissions"]}
+    assert rows["audit.read"]["assignable"] is False and rows["audit.read"]["effective"] is False
+    assert rows["inventory.read"]["effective"] is True
+
+
+def test_revoking_an_older_assignment_keeps_the_row_and_audits_it(client, db, setup_data, staff):
+    for code in ("audit.read", "inventory.create", "dashboard.read"):
+        give_legacy(db, setup_data, staff, code)
+    before = len(staff_access_audits(db))
+    total = db.query(StaffAccessAssignment).filter_by(staff_user_id=staff.id).count()
+
+    for code in ("audit.read", "inventory.create"):
+        response = client.delete(f"{permissions_url(staff)}/{permission_id(db, code)}")
+        assert response.status_code == 200, response.text
+
+    assert active_codes(db, staff) == {"dashboard.read"}
+    assert db.query(StaffAccessAssignment).filter_by(staff_user_id=staff.id).count() == total   # no hard delete
+    audits = staff_access_audits(db)[before:]
+    assert [(a.action, a.details["revoked_permission_id"]) for a in audits] == [
+        ("DELETE", permission_id(db, "audit.read")), ("DELETE", permission_id(db, "inventory.create"))]
+    # Revoking again: nothing active to revoke.
+    assert client.delete(f"{permissions_url(staff)}/{permission_id(db, 'audit.read')}").status_code == 404
+    # Out-of-policy codes still cannot be assigned again.
+    again = client.put(permissions_url(staff), json={"permission_ids": [permission_id(db, "audit.read")]})
+    assert again.status_code == 422
+
+
+def test_revoking_is_admin_only_and_campus_isolated(client, db, setup_data, staff):
+    give_legacy(db, setup_data, staff, "audit.read")
+    other_campus = Campus(name="Other Campus", code="OTHER-REVOKE")
+    db.add(other_campus)
+    db.commit()
+    other_admin = create_test_user(db, other_campus.id, "ADMIN")
+    manager = create_test_user(db, setup_data["campus"].id, "KITCHEN_MANAGER")
+    url = f"{permissions_url(staff)}/{permission_id(db, 'audit.read')}"
+
+    authenticate_as(client, manager)
+    assert client.delete(url).status_code == 403
+    authenticate_as(client, staff)
+    assert client.delete(url).status_code == 403
+    authenticate_as(client, other_admin)
+    assert client.delete(url).status_code == 404
+    assert "audit.read" in active_codes(db, staff)
+
+
+def test_admin_and_manager_access_is_unchanged(client, db, setup_data):
+    manager = create_test_user(db, setup_data["campus"].id, "KITCHEN_MANAGER")
+    assert client.get("/api/audit").status_code == 200                    # ADMIN (default session)
+    authenticate_as(client, manager)
+    me = set(client.get("/api/authorization/me").json()["permissions"])
+    from app.api.dependencies import KITCHEN_MANAGER_PERMISSIONS
+    assert me == set(KITCHEN_MANAGER_PERMISSIONS)
+    assert client.get("/api/audit").status_code == 200
 
 
 def test_staff_detail_flags_older_assignments(

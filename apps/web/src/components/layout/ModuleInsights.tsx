@@ -4,7 +4,6 @@ import type { ElementType } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
-  CalendarRange,
   ClipboardCheck,
   CookingPot,
   FileText,
@@ -58,8 +57,7 @@ const MODULES: Record<string, Module> = {
     insights: ({ headcount, meals, planning }) => [
       headcount ? { label: "Today's headcount", value: headcount.today === null ? "Not recorded" : n(headcount.today), href: "/dashboard/meals", icon: Users } : null,
       meals ? { label: "Open meal records", value: `${n(meals.open_count)} · ${n(meals.awaiting_close_count)} from earlier days`, href: "/dashboard/meals", icon: UtensilsCrossed, tone: meals.awaiting_close_count ? "warning" : "neutral" } : null,
-      planning ? { label: "Plans for the next 7 days", value: n(planning.upcoming.length), href: "/dashboard/meal-plans", icon: CalendarRange } : null,
-      planning ? { label: "Drafts to finish", value: `${n(planning.draft_plans)} plans · ${n(planning.draft_standards)} standards`, href: "/dashboard/portion-standards", icon: AlertTriangle, tone: planning.draft_plans || planning.draft_standards ? "warning" : "neutral" } : null,
+      planning ? { label: "Portion standards to finish", value: `${n(planning.draft_standards)} drafts`, href: "/dashboard/portion-standards", icon: AlertTriangle, tone: planning.draft_standards ? "warning" : "neutral" } : null,
     ],
   },
   outsourced: {
@@ -85,7 +83,6 @@ const ROUTES: Record<string, keyof typeof MODULES> = {
   "/dashboard/opening-stock": "stock",
   "/dashboard/kitchen-issues": "stock",
   "/dashboard/meals": "meals",
-  "/dashboard/meal-plans": "meals",
   "/dashboard/portion-standards": "meals",
   "/dashboard/outsourced-food": "outsourced",
 };

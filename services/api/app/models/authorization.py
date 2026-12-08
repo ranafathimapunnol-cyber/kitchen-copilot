@@ -40,7 +40,7 @@ class Permission(Base):
     )
 
     action: Mapped[str] = mapped_column(
-        String(10),
+        String(20),  # 20 since migration f6b2d8e4a1c9 (ACKNOWLEDGE)
         nullable=False,
     )
 
@@ -58,7 +58,8 @@ class Permission(Base):
             name="uq_permission_module_action",
         ),
         CheckConstraint(
-            "action IN ('CREATE', 'READ', 'UPDATE')",
+            # ACKNOWLEDGE, RESOLVE, DELETE since migration f6b2d8e4a1c9 (M6).
+            "action IN ('CREATE', 'READ', 'UPDATE', 'ACKNOWLEDGE', 'RESOLVE', 'DELETE')",
             name="ck_permission_allowed_actions",
         ),
     )

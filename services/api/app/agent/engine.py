@@ -12,6 +12,8 @@ the screen the person is viewing).
 """
 
 import json
+import logging
+import re
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -22,6 +24,7 @@ from sqlalchemy.orm import Session
 from app.agent import tools as T
 from app.agent.intent import Intent, understand
 from app.core.clock import campus_today
+from app.core.config import settings
 from app.models.agent import AgentMessage, AgentProposal
 from app.models.master_data import Item, MealSession, Menu
 from app.models.user import User
@@ -32,9 +35,9 @@ WORKFLOW_TITLES = {
     "stock_difference": "Investigate a stock difference",
     "attention": "What needs attention",
 }
+logger = logging.getLogger(__name__)
 HELP = ("I can help with these jobs:\n"
         "• What needs attention — e.g. \"What needs my attention today?\" (on any screen, I focus on that screen)\n"
-        "• Plan and procure — e.g. \"Plan tomorrow's lunch for 450 people and tell me what we need to buy.\"\n"
         "• Explain spending — e.g. \"Why did food spending go up this month compared with last month?\"\n"
         "• Investigate a stock difference — e.g. \"Today's rice count is 12 kg below the system. Find out why.\"")
 
@@ -50,6 +53,9 @@ class Reply:
         self.sources: list[dict] = []
         self.proposals: list[AgentProposal] = []
         self.status = "answered"
+        # True when `plan` was written from what this turn actually did (a
+        # prepared request); otherwise the steps are taken from the trace.
+        self.exact_steps = False
 
     def say(self, line: str):
         self.text.append(line)
@@ -107,27 +113,35 @@ def add_procedures(trace: T.Trace, reply: Reply, topic: str):
 
 
 def same_pending(trace: T.Trace, action: str, payload: dict) -> AgentProposal | None:
-    """An identical proposal on this campus still waiting for a decision."""
+    """An identical proposal on this campus still waiting for a decision (or,
+    for the same person, still a draft)."""
     from app.agent.executor import expired
 
-    wanted = json.dumps(jsonable_encoder(payload), sort_keys=True)
+    wanted = json.dumps(jsonable_encoder({k: v for k, v in payload.items() if k not in ("requested_on", "current_stock",
+                                                                                       "expected_stock")}), sort_keys=True)
     for p in trace.db.query(AgentProposal).filter(AgentProposal.campus_id == trace.user.campus_id,
                                                   AgentProposal.action_type == action,
-                                                  AgentProposal.status == "PENDING"):
-        if not expired(p) and json.dumps(jsonable_encoder(p.payload), sort_keys=True) == wanted:
+                                                  AgentProposal.status.in_(["PENDING", "DRAFT"])):
+        if p.status == "DRAFT" and p.created_by != trace.user.id:
+            continue
+        have = json.dumps(jsonable_encoder({k: v for k, v in (p.payload or {}).items()
+                                            if k not in ("requested_on", "current_stock", "expected_stock")}), sort_keys=True)
+        if not expired(p) and have == wanted:
             return p
     return None
 
 
 def propose(trace: T.Trace, reply: Reply, workflow: str, action: str, title: str, rationale: str, payload: dict,
-            permission: str) -> AgentProposal | None:
+            permission: str, status: str = "PENDING") -> AgentProposal | None:
     # Asking again must not queue the same action twice: in this conversation
     # the waiting proposal is shown again; from another one it is named.
     existing = same_pending(trace, action, payload)
     if existing:
         trace.record("plan", "propose", {"action": action, "title": title},
                      {"existing_proposal_id": existing.id, "created": False})
-        if existing.conversation_id == trace.conversation_id:
+        # In this conversation, or the person's own draft: show it again.
+        if existing.conversation_id == trace.conversation_id or (existing.status == "DRAFT"
+                                                                 and existing.created_by == trace.user.id):
             reply.proposals.append(existing)
         else:
             reply.say(f"The same proposal (\u201c{existing.title}\u201d) is already waiting for a decision under "
@@ -135,7 +149,7 @@ def propose(trace: T.Trace, reply: Reply, workflow: str, action: str, title: str
         return existing
     p = AgentProposal(campus_id=trace.user.campus_id, conversation_id=trace.conversation_id, workflow=workflow,
                       action_type=action, title=title[:300], rationale=rationale, payload=payload,
-                      required_permission=permission, status="PENDING", created_by=trace.user.id, result={})
+                      required_permission=permission, status=status, created_by=trace.user.id, result={})
     trace.db.add(p)
     trace.db.flush()
     trace.record("plan", "propose", {"action": action, "title": title}, {"proposal_id": p.id})
@@ -148,118 +162,13 @@ def propose(trace: T.Trace, reply: Reply, workflow: str, action: str, title: str
 # ============================================================
 
 def plan_procure(trace: T.Trace, reply: Reply, today: date):
-    db, user, intent = trace.db, trace.user, reply.intent
-    reply.plan = ["Find the date, meal session, menu and headcount", "Read the approved per-person standards in effect",
-                  "Calculate required quantities with the application's planning formula",
-                  "Compare with current stock and work out what to buy",
-                  "Prepare a draft meal plan and draft purchase orders for your approval"]
-    if not T.allowed(db, user, "meal_options"):
-        return deny(reply, "meal planning")
-    options = T.call(trace, "meal_options")
-    if not intent.plan_date:
-        return ask(reply, "Which date should I plan for?",
-                   [("Today", "today"), ("Tomorrow", "tomorrow"), ("Day after tomorrow", "day after tomorrow")])
-    if date.fromisoformat(intent.plan_date) < today:
-        intent.plan_date = None
-        return ask(reply, "Meal plans are made for today or a later date. Which date should I plan for?",
-                   [("Today", "today"), ("Tomorrow", "tomorrow")])
-    sessions = options["meal_sessions"]
-    if not intent.meal_session_id:
-        return ask(reply, "Which meal session?", [(s["name"], s["name"]) for s in sessions])
-    menus = [m for m in options["menus"] if m["meal_session_id"] == intent.meal_session_id]
-    if not menus:
-        with_menus = {m["meal_session_id"] for m in options["menus"]}
-        others = [(s["name"], s["name"]) for s in sessions if s["id"] != intent.meal_session_id and s["id"] in with_menus]
-        if not others:
-            return ask(reply, "No meal session has an active menu yet, so there is nothing to plan. "
-                              "An Admin or Kitchen Manager can add menus on the Menus screen.", [])
-        intent.meal_session_id = None
-        return ask(reply, "That meal session has no active menu. Choose another session.", others)
-    if not intent.menu_id or intent.menu_id not in {m["id"] for m in menus}:
-        if len(menus) == 1:
-            intent.menu_id = menus[0]["id"]
-        else:
-            return ask(reply, "Which menu?", [(m["name"], m["name"]) for m in menus])
-    session_name = next(s["name"] for s in sessions if s["id"] == intent.meal_session_id)
-    menu_name = next(m["name"] for m in menus if m["id"] == intent.menu_id)
-    need = T.call(trace, "plan_requirements", plan_date=date.fromisoformat(intent.plan_date),
-                  meal_session_id=intent.meal_session_id, menu_id=intent.menu_id, headcount=intent.headcount)
-    if not need["headcount"]:
-        return ask(reply, f"How many people should I plan {session_name} on {day_text(intent.plan_date)} for? "
-                          "There is no meal record with an expected headcount yet.",
-                   [("400 people", "400 people"), ("450 people", "450 people"), ("500 people", "500 people")])
-    intent.headcount = need["headcount"]
-    if not need["lines"]:
-        reply.say(f"{menu_name} has no approved per-person standard in effect on {day_text(intent.plan_date)}, "
-                  "so I can't calculate quantities. Approve standards on the Portion Standards screen first.")
-        reply.links.append({"label": "Portion standards", "href": "/dashboard/portion-standards"})
-        return
-    reply.say(f"{session_name} on {day_text(intent.plan_date)}, menu {menu_name}, for {need['headcount']} people "
-              f"(headcount from {need['headcount_source']}).")
-    rows = [[l["item_name"], l["standard"], f'{l["required"]} {l["base_unit_symbol"]}' if l["required"] else "—",
-             f'{l["available_stock"]} {l["base_unit_symbol"]}',
-             f'{l["gap"]} {l["base_unit_symbol"]}' if l["gap"] not in (None, "0", "0.000") and Decimal(l["gap"]) > 0
-             else "Nothing"] for l in need["lines"]]
-    reply.blocks.append({"type": "table", "title": "Requirements (application calculation)",
-                         "columns": ["Item", "Approved standard", "Required", "In stock now", "To buy"], "rows": rows,
-                         "note": need["availability_note"]})
-    for w in need["warnings"]:
-        reply.say(f"Note: {w}")
-    if need["unavailable_items"]:
-        reply.blocks.append({"type": "list", "title": "Not included",
-                             "items": [f'{u["item_name"]}: {u["reason"]}' for u in need["unavailable_items"]]})
-    add_procedures(trace, reply, f"{menu_name} {session_name} meal planning quantities preparation")
-
-    if need["existing_plan"]:
-        ep = need["existing_plan"]
-        reply.say(f"A meal plan already exists for this slot ({ep['plan_number']}, {ep['status'].lower()}), "
-                  "so I won't propose another.")
-        reply.links.append({"label": ep["plan_number"], "href": "/dashboard/meal-plans"})
-    else:
-        lines = [{"item_id": l["item_id"]} for l in need["lines"]]
-        propose(trace, reply, "plan_procure", "CREATE_MEAL_PLAN_DRAFT",
-                f"Draft meal plan: {session_name}, {day_text(intent.plan_date)} ({need['headcount']} people)",
-                f"Uses the approved standards of {menu_name}; required quantities as shown. The plan is saved as a "
-                "DRAFT; approving it stays on the Meal Plans screen.",
-                {"plan_date": intent.plan_date, "meal_session_id": intent.meal_session_id, "menu_id": intent.menu_id,
-                 "expected_headcount": need["headcount"], "lines": lines,
-                 "notes": "Prepared by Kitchen Copilot and approved by a person."},
-                "meal_plan.create")
-
-    gaps = [l for l in need["lines"] if l["gap"] and Decimal(l["gap"]) > 0]
-    if not gaps:
-        reply.say("Current stock covers every item; nothing needs to be bought.")
-        return
-    if not T.allowed(db, user, "last_suppliers"):
-        reply.say(f"{len(gaps)} item(s) need buying. You don't have purchase-order access, so I haven't prepared orders.")
-        return
-    suppliers = T.call(trace, "last_suppliers", item_ids=[l["item_id"] for l in gaps])["by_item"]
-    groups: dict[int, dict] = {}
-    unsourced = []
-    for l in gaps:
-        s = suppliers.get(l["item_id"])
-        if not s:
-            unsourced.append(l["item_name"])
-            continue
-        g = groups.setdefault(s["supplier_id"], {"name": s["supplier_name"], "items": []})
-        g["items"].append(l)
-    order_date = today
-    expected = date.fromisoformat(intent.plan_date) if date.fromisoformat(intent.plan_date) >= today else None
-    for supplier_id, g in groups.items():
-        items = [{"item_id": l["item_id"], "quantity": l["gap"], "unit_id": l["base_unit_id"],
-                  "item_name": l["item_name"], "unit_symbol": l["base_unit_symbol"]} for l in g["items"]]
-        propose(trace, reply, "plan_procure", "CREATE_PURCHASE_ORDER_DRAFT",
-                f"Draft purchase order to {g['name']} ({len(items)} item{'s' if len(items) != 1 else ''})",
-                f"Shortfall against current stock for {session_name} on {day_text(intent.plan_date)}; supplier is the "
-                "one each item was last bought from. Saved as a DRAFT; placing the order stays on the Purchase "
-                "Orders screen.",
-                {"supplier_id": supplier_id, "supplier_name": g["name"], "order_date": order_date.isoformat(),
-                 "expected_date": expected.isoformat() if expected else None,
-                 "remarks": f"For {session_name} on {intent.plan_date} (Kitchen Copilot proposal).", "items": items},
-                "purchase_order.create")
-    if unsourced:
-        reply.say("No earlier supplier on record for: " + ", ".join(unsourced) +
-                  ". Add these to a purchase order yourself.")
+    """Meal plans were removed from the application (owner request 4 Dec
+    2026), so Copilot no longer drafts meal plans or plan-based orders."""
+    reply.plan = ["Explain where planning moved"]
+    reply.say("Meal planning was removed from Kitchen Copilot, so I can't draft meal plans. Low-stock and "
+              "overdue-delivery tasks are created automatically under Tasks, and purchase orders are prepared on the "
+              "Purchases screen.")
+    reply.links.append({"label": "Tasks", "href": "/dashboard/tasks"})
 
 
 # ============================================================
@@ -445,7 +354,7 @@ PAGE_FOCUS = (
      "stock", ("stock", "counts", "kitchen")),
     (("/dashboard/purchase-orders", "/dashboard/receipts", "/dashboard/supplier", "/dashboard/purchase-payment-report"),
      "purchasing", ("payments", "spending", "stock")),
-    (("/dashboard/meals", "/dashboard/meal-plans", "/dashboard/meal-sessions", "/dashboard/menus",
+    (("/dashboard/meals", "/dashboard/meal-sessions", "/dashboard/menus",
       "/dashboard/menu-main-items", "/dashboard/portion-standards"),
      "meals and planning", ("headcount", "meals", "planning", "outsourced")),
     (("/dashboard/outsourced-food",), "outsourced food", ("outsourced", "meals")),
@@ -501,12 +410,9 @@ def findings(data: dict, keys: tuple[str, ...]) -> tuple[list[tuple[str, str]], 
             if d["open_count"]:
                 info.append((f"{plural(d['open_count'], 'meal record')} open in total.", "/dashboard/meals"))
         elif key == "planning":
-            if d["draft_plans"]:
-                act.append((f"{plural(d['draft_plans'], 'meal plan')} still in draft.", "/dashboard/meal-plans"))
             if d["draft_standards"]:
                 act.append((f"{plural(d['draft_standards'], 'portion standard')} still in draft.",
                             "/dashboard/portion-standards"))
-            info.append((f"{plural(len(d['upcoming']), 'meal plan')} for the next 7 days.", "/dashboard/meal-plans"))
         elif key == "stock":
             if d["below_minimum"]:
                 names = ", ".join(f"{r['item_name']} ({qty(r['balance'])} of {qty(r['minimum'])}{' ' + r['unit'] if r['unit'] else ''})"
@@ -542,23 +448,94 @@ def findings(data: dict, keys: tuple[str, ...]) -> tuple[list[tuple[str, str]], 
     return act, info
 
 
-def attention(trace: T.Trace, reply: Reply, page: str | None):
-    label, keys = page_focus(page)
+HERE = (" here ", "this screen", "this page", "on screen", "current page", "current screen")
+
+
+def extra_findings(trace: T.Trace, keys: tuple[str, ...]) -> list[tuple[str, str]]:
+    """What the overview does not cover: expired and expiring batches, late
+    deliveries, approval requests waiting for this person and their own open
+    tasks. Each comes from a permission-checked tool; one the person may not
+    use is skipped (never guessed)."""
+    db, user = trace.db, trace.user
+    out: list[tuple[str, str]] = []
+    if "stock" in keys and T.allowed(db, user, "get_expiry_alerts"):
+        from app.agent.ops_tools import NamedArgs
+
+        rows = T.call(trace, "get_expiry_alerts", args=NamedArgs())["items"]
+        expired = [r for r in rows if r["expired"]]
+        soon = [r for r in rows if not r["expired"]]
+
+        def batch(r):
+            left = f", {r['quantity']} {r['unit']}".rstrip() + " left" if r["quantity"] else ""
+            when = ("expired " + day_text(r["expiry_date"]) if r["expired"] else
+                    "expires today" if r["days_left"] == 0 else "expires tomorrow" if r["days_left"] == 1 else
+                    f"expires {day_text(r['expiry_date'])}")
+            return f"{r['item']} ({when}{left})"
+        if expired:
+            out.append((f"Expired stock: {', '.join(batch(r) for r in expired[:3])}"
+                        f"{' and more' if len(expired) > 3 else ''}.", "/dashboard/operational-alerts"))
+        if soon:
+            out.append((f"Expiring soon: {', '.join(batch(r) for r in soon[:3])}"
+                        f"{' and more' if len(soon) > 3 else ''}.", "/dashboard/operational-alerts"))
+    if ("payments" in keys or "stock" in keys) and T.allowed(db, user, "get_operational_alerts"):
+        from app.agent.ops_tools import NamedArgs
+
+        late = [a for a in T.call(trace, "get_operational_alerts", args=NamedArgs())["items"]
+                if a.get("type") in ("OVERDUE_DELIVERY", "DELAYED_DELIVERY", "NOT_RECEIVED")]
+        for a in late[:3]:
+            out.append((f"{a['title']}.", "/dashboard/purchases"))
+        if len(late) > 3:
+            out.append((f"{len(late) - 3} more deliveries or receipts are late.", "/dashboard/operational-alerts"))
+    from app.agent.ops_tools import NamedArgs, TaskArgs
+
+    if T.allowed(db, user, "get_pending_approvals"):
+        requests = T.call(trace, "get_pending_approvals", args=NamedArgs())["requests"]
+        decide = [r for r in requests if r["can_decide"]]
+        waiting = [r for r in requests if r["yours"] and not r["can_decide"]]
+        if decide:
+            out.append((f"{plural(len(decide), 'request')} waiting for your approval: "
+                        f"{'; '.join(r['title'] for r in decide[:2])}{' and more' if len(decide) > 2 else ''}.",
+                        "/dashboard/approvals"))
+        if waiting:
+            out.append((f"{plural(len(waiting), 'request')} of yours waiting for someone to approve.", "/dashboard/approvals"))
+    if T.allowed(db, user, "get_task_summary"):
+        mine = T.call(trace, "get_task_summary", args=TaskArgs(mine=True))
+        active = mine["counts"]["pending"] + mine["counts"]["in_progress"]
+        if active:
+            overdue = mine["counts"]["overdue"]
+            titles = "; ".join(t["title"] for t in mine["open"][:2])
+            out.append((f"You have {plural(active, 'open task')}{f' ({overdue} overdue)' if overdue else ''}: {titles}"
+                        f"{' and more' if active > 2 else ''}.", "/dashboard/tasks"))
+    return out
+
+
+def attention(trace: T.Trace, reply: Reply, page: str | None, text: str = ""):
+    """What needs attention: the dashboard overview's findings, plus expiry,
+    late deliveries, approvals and the person's own tasks. The screen the
+    person is on narrows it only when they ask about "this screen" / "here"."""
+    plain = " " + re.sub(r"[^a-z0-9]+", " ", text.lower()) + " "
+    asked_here = any(h in plain for h in HERE)
+    label, keys = page_focus(page) if asked_here else (None, ALL_SECTIONS)
     reply.plan = ["Read the campus overview through the dashboard's own permission checks",
+                  "Check expiring stock, late deliveries, approvals waiting for you and your tasks",
                   f"Pick out what matters for {label}" if label else "Pick out anything that needs action",
                   "List each finding with the screen where it can be handled"]
     data = T.call(trace, "operations_overview")
     act, info = findings(data, keys)
+    act += extra_findings(trace, keys)
     if label and not act and not info:
         # Nothing on this screen's topics is visible to this user; widen.
-        label, (act, info) = None, findings(data, ALL_SECTIONS)
-    where = f" for {label}" if label else ""
+        label, keys = None, ALL_SECTIONS
+        act, info = findings(data, keys)
+        act += extra_findings(trace, keys)
+    where = f" on {label}" if label else ""
     campus = data.get("campus_name") or "your campus"
     if act:
-        reply.say(f"{plural(len(act), 'thing')} at {campus} need{'s' if len(act) == 1 else ''} attention{where}.")
+        reply.say(f"Here is what needs your attention{where} at {campus} today:")
         reply.blocks.append({"type": "list", "title": "Needs attention", "items": [t for t, _h in act]})
+        reply.say("Would you like me to look into any of these?")
     elif info:
-        reply.say(f"Nothing at {campus} needs action{where} right now.")
+        reply.say(f"Good news: nothing at {campus} needs action{where} right now.")
     else:
         reply.say("You don't have access to any of the figures this summary uses. Ask your Admin if you need them.")
     if info:
@@ -568,10 +545,13 @@ def attention(trace: T.Trace, reply: Reply, page: str | None):
         if href not in seen:
             seen.add(href)
             reply.links.append({"label": LINK_LABELS.get(href, "Open"), "href": href})
-    reply.choices = [{"label": a, "text": b} for a, b in FOLLOW_UPS.get(label or "", [])]
+    reply.choices = [{"label": a, "text": b} for a, b in FOLLOW_UPS.get(label or "", [])] or [
+        {"label": "Low stock", "text": "Show low stock items"}, {"label": "Expiring stock", "text": "Which items are expiring?"},
+        {"label": "My tasks", "text": "Show my pending tasks"}]
 
 
-LINK_LABELS = {"/dashboard/meals": "Meal records", "/dashboard/meal-plans": "Meal plans",
+LINK_LABELS = {"/dashboard/meals": "Meal records", "/dashboard/approvals": "Approvals", "/dashboard/tasks": "Tasks",
+               "/dashboard/purchases": "Purchases", "/dashboard/operational-alerts": "Operational alerts",
                "/dashboard/portion-standards": "Portion standards", "/dashboard/stock": "Stock",
                "/dashboard/stock-adjustments": "Stock adjustments", "/dashboard/kitchen-issues": "Kitchen issues",
                "/dashboard/outsourced-food": "Outsourced food", "/dashboard/analytics": "Spending analytics",
@@ -582,40 +562,379 @@ LINK_LABELS = {"/dashboard/meals": "Meal records", "/dashboard/meal-plans": "Mea
 # TURN
 # ============================================================
 
+CLARIFY = ("I'm not sure what you'd like me to do. Could you tell me a little more? For example, ask about stock, "
+           "purchases, spending, headcount, menus or your tasks.")
+CLARIFY_AGAIN = ("I still couldn't work out the request. Try one of the suggestions below, or describe what you need "
+                 "in a few words, like \u201cHow much rice do we have?\u201d")
+
+
+def converse(reply: Reply, kind: str, text: str, user: User) -> None:
+    from app.agent import conversation as conv
+
+    answer, choices = conv.reply_for(kind, text, user.full_name)
+    reply.say(answer)
+    reply.choices = choices
+
+
+def clarify(reply: Reply, page: str | None, earlier: dict | None) -> None:
+    """One clear question, never the same one twice in a row."""
+    from app.agent import conversation as conv
+
+    reply.intent.category = conv.CLARIFICATION
+    again = bool(earlier and earlier.get("category") == conv.CLARIFICATION)
+    reply.status = "answered" if again else "needs_info"
+    reply.say(CLARIFY_AGAIN if again else CLARIFY)
+    label, _keys = page_focus(page)
+    reply.choices = [{"label": "What needs attention" + (" here" if label else ""),
+                      "text": "What needs attention" + (" on this screen?" if label else " today?")}] + [
+        c for c in conv.EXAMPLES[1:]]
+
+
+def answers_pending(db: Session, user: User, text: str, today: date, earlier: dict | None) -> bool:
+    """Whether this message answers the Stage 12 question of the previous turn
+    (which item to investigate) rather than asking something new."""
+    from app.agent import planner
+    from app.agent.intent import campus_names, rule_read
+
+    if not earlier or earlier.get("workflow") != "stock_difference" or earlier.get("item_id"):
+        return False
+    if planner.rule_plan(text, planner.campus_names(db, user), None) is not None:
+        return False                                 # a request of its own
+    return rule_read(text, today, campus_names(db, user)).item_id is not None
+
+
+STILL_NEED = "I still need that detail to continue."
+
+
+def not_repeated(reply: Reply, earlier: dict | None) -> None:
+    """A follow-up question identical to the one just asked is not asked
+    again: it is put differently once, and then the request is set aside."""
+    question = (earlier or {}).get("question")
+    if reply.status != "needs_info" or not question:
+        return
+    asked = "\n\n".join(reply.text)
+    if question.startswith(STILL_NEED):
+        # Asked twice already: stop asking.
+        reply.status = "answered"
+        reply.intent.tool, reply.intent.args = None, {}
+        reply.text = ["I've set that request aside. Ask me again whenever you're ready, or tell me what else you need."]
+    elif asked == question:
+        reply.text = [STILL_NEED + " Please answer the question above, or ask me something else and I'll set this "
+                      "request aside."]
+
+
+def run_workflow(trace: T.Trace, reply: Reply, today: date, text: str, page: str | None) -> None:
+    db = trace.db
+    intent = reply.intent
+    try:
+        # A savepoint: an unexpected failure (a database error, a bug) undoes
+        # this turn's work, including half-prepared proposals, but keeps the
+        # conversation and the question.
+        with db.begin_nested():
+            try:
+                if intent.workflow == "attention":
+                    attention(trace, reply, page, text)
+                elif intent.workflow == "plan_procure":
+                    plan_procure(trace, reply, today)
+                elif intent.workflow == "explain_spending":
+                    explain_spending(trace, reply, today)
+                else:
+                    stock_difference(trace, reply, today, text)
+            except T.ToolDenied:
+                deny(reply, "the records this needs")
+            except HTTPException as exc:
+                reply.status = "error"
+                reply.say(f"The application refused this step: {exc.detail}")
+    except Exception:  # noqa: BLE001 - logged; the person gets a clear answer
+        logger.exception("Kitchen Copilot turn failed in conversation %s", trace.conversation_id)
+        reply.proposals.clear()
+        trace.steps[:] = [s for s in trace.steps if s in db]
+        reply.status = "error"
+        reply.text = ["I could not finish this request because of an internal error. Nothing was changed; "
+                      "please try again."]
+
+
+# ============================================================
+# STEPS ("How I worked on this")
+# ============================================================
+
+STEP_LABELS = {
+    "get_inventory_status": "current stock", "get_low_stock_items": "low-stock items",
+    "get_expiry_alerts": "expiring stock", "get_stock_movements": "stock movements",
+    "search_suppliers": "the supplier list", "get_supplier_item_prices": "supplier prices",
+    "compare_suppliers": "supplier price comparison", "get_purchase_summary": "purchase spending",
+    "get_purchase_history": "purchase history", "suggest_purchases": "purchase suggestions",
+    "get_pending_approvals": "approvals waiting", "get_task_summary": "tasks",
+    "get_operational_alerts": "operational alerts", "get_dashboard_summary": "dashboard figures",
+    "get_meal_headcount": "meal headcount", "get_daily_menu": "the menu", "get_meal_records": "meal records",
+    "get_outsourced_food": "outsourced food orders", "get_consumption_summary": "kitchen consumption",
+    "generate_report": "the report", "last_suppliers": "recent suppliers", "procedures": "approved procedures",
+    "spending_comparison": "the spending comparison", "operations_overview": "the campus overview",
+    "headcount_summary": "the headcount summary", "find_item": "the item record",
+    "latest_count_line": "the latest stock count", "item_movements": "the stock ledger",
+    "unposted_documents": "unposted documents",
+}
+
+
+def step_label(name: str) -> str:
+    return STEP_LABELS.get(name, name.replace("_", " "))
+
+
+def steps_for(reply: Reply, trace: T.Trace) -> list[str]:
+    """The steps shown under "How I worked on this": only what this turn
+    really did. Conversation, general questions and clarifying questions have
+    none; a failed or refused read is shown as such, never as done."""
+    from app.agent import conversation as conv
+
+    if reply.intent.category in conv.CONVERSATIONAL or reply.status == "needs_info":
+        return []
+    if reply.exact_steps and reply.status == "answered":
+        return [s for s in reply.plan if isinstance(s, str) and s.strip()]
+    out: list[str] = []
+    for step in trace.steps:
+        if step.kind != "tool":
+            continue
+        label = step_label(step.name)
+        if step.ok:
+            line = f"Checked {label}"
+        elif (step.output or {}).get("denied"):
+            line = f"Could not check {label}: your role does not have access"
+        else:
+            line = f"Could not check {label}: the application refused it"
+        if line not in out:
+            out.append(line)
+    return out
+
+
+# ============================================================
+# FOLLOW-UPS AND GENERAL QUESTIONS
+# ============================================================
+
+def general_answer(trace: T.Trace, reply: Reply, text: str, earlier: list[tuple[str, str]] | None = None,
+                   planning_failed: bool = False, chat: bool = False) -> None:
+    """A general-knowledge question (or casual chat the patterns did not
+    know), answered by Gemini from the person's words alone: no campus data is
+    sent and no tool runs."""
+    from app.agent import conversation as conv
+    from app.agent import llm
+
+    reply.intent.category = conv.GENERAL_CONVERSATION if chat else conv.GENERAL_KNOWLEDGE
+    later = "I can still help with your kitchen records: stock, purchases, headcount, menus or tasks."
+    if not llm.available():
+        reply.say("I can answer general questions only when the AI model is set up, and it isn't set up here. " + later)
+        return
+    state = {} if planning_failed else llm.health()
+    if planning_failed or state.get("state") == "unavailable":
+        reason = llm.REASON_TEXT.get(state.get("reason"), "is unavailable") if state else "is unavailable"
+        reply.say(f"I can't answer general questions right now because the AI model {reason}. " + later)
+        return
+    try:
+        answer = llm.answer_general(text, earlier)
+    except llm.LlmError as exc:
+        llm.mark_failed(exc)
+        trace.record("llm", "general_answer", {"model": settings.GEMINI_MODEL}, {"error": exc.reason,
+                                                                                "status": exc.status}, ok=False)
+        reply.say(f"Sorry, I couldn't answer that just now: the AI model {exc.friendly}. Please try again in a "
+                  "moment. " + later)
+        return
+    trace.record("llm", "general_answer", {"model": settings.GEMINI_MODEL, "campus_data": False},
+                 {"chars": len(answer)})
+    if answer == llm.NEEDS_RECORDS:
+        reply.intent.category = conv.CLARIFICATION
+        reply.say("That sounds like a question about your campus records. Could you tell me which ones, for example "
+                  "stock, purchases, headcount or tasks?")
+        reply.choices = conv.EXAMPLES
+        return
+    reply.intent.reader = "gemini"
+    reply.say(answer)
+    if not chat:
+        reply.intent.notes.append("General knowledge from the AI model, not from your campus records. Facts that "
+                                  "change over time may be out of date.")
+
+
+def follow_up(trace: T.Trace, reply: Reply, kind: str, text: str, previous: dict | None, page: str | None,
+              today: date) -> None:
+    """"Are you sure?", "Why?", "Tell me more", "How did you do that?" about
+    the previous answer of this conversation (same user and campus)."""
+    from app.agent import answers, planner
+    from app.agent import conversation as conv
+
+    prev = previous or {}
+    category = prev.get("category")
+    if not prev.get("text"):
+        reply.say("Sure about what? Ask me anything about your kitchen and I'll check the records for you."
+                  if kind == "FOLLOW_UP_SURE" else
+                  "Could you tell me what you'd like to know more about? For example, ask about stock, purchases, "
+                  "headcount or your tasks.")
+        reply.choices = conv.EXAMPLES
+        return
+    if prev.get("status") == "needs_info":
+        # Keep the open question, and say why it was asked.
+        reply.intent.workflow, reply.intent.tool = prev.get("workflow"), prev.get("tool")
+        reply.intent.args, reply.intent.category = prev.get("args") or {}, category
+        reply.status = "needs_info"
+        reply.say("I asked because I need that detail before I can continue: " + prev["text"])
+        return
+    if category == conv.GENERAL_KNOWLEDGE:
+        question = {"FOLLOW_UP_SURE": "Are you sure? Please double-check that answer and say if it may have changed.",
+                    "FOLLOW_UP_WHY": "Why? Please explain briefly.",
+                    "FOLLOW_UP_HOW": "How do you know that?",
+                    "FOLLOW_UP_MORE": "Tell me more about that."}.get(kind, text)
+        general_answer(trace, reply, question, earlier=[(prev.get("asked") or "", prev["text"])])
+        return
+    worked = category not in conv.CONVERSATIONAL and (prev.get("tool") or prev.get("workflow") not in (None, "ops"))
+    if not worked:
+        reply.say({"FOLLOW_UP_SURE": "Yes! 😊 Is there anything you'd like me to check for you?",
+                   "FOLLOW_UP_MORE": "There isn't more to it, that was just a quick chat! What would you like me to "
+                                     "look into?"}.get(kind, "I didn't need to check any records for that. Ask me about "
+                                                            "stock, purchases, headcount or tasks and I'll show you "
+                                                            "how I work it out."))
+        return
+    steps = [s for s in prev.get("plan") or [] if isinstance(s, str) and s.strip()]
+    tools = prev.get("tools") or []
+    checked = list(dict.fromkeys(step_label(t["name"]) for t in tools if t.get("ok")))
+    failed = list(dict.fromkeys(step_label(t["name"]) for t in tools if not t.get("ok")))
+    if kind == "FOLLOW_UP_MORE":
+        tool, args = prev.get("tool"), prev.get("args") or {}
+        if tool and tool in planner.OPS_ARGS:
+            # Read it again, in full and up to date.
+            reply.intent.workflow, reply.intent.tool, reply.intent.args = "ops", tool, args
+            reply.intent.category = conv.category_of(tool, args)
+            try:
+                answers.run(trace, reply, planner.Plan(tool, planner.validated(tool, args), "rules"))
+            except T.ToolDenied:
+                deny(reply, "the records this needs")
+                return
+            reply.text.insert(0, "Here are the details again, freshly checked:")
+            return
+        if prev.get("workflow") in ("attention", "explain_spending"):
+            reply.intent.workflow = prev["workflow"]
+            reply.intent.category = conv.category_of(prev["workflow"])
+            run_workflow(trace, reply, today, prev.get("asked") or "", page)
+            return
+    if kind == "FOLLOW_UP_SURE":
+        line = ("Yes. That answer was read directly from your campus records"
+                + (f" ({', '.join(checked)})" if checked else "") + ", not guessed. Records change as people work, "
+                "so ask again any time for the latest figures.")
+        if failed:
+            line += f" One part may be incomplete: I could not check {', '.join(failed)}."
+        reply.say(line)
+        return
+    if steps:
+        reply.say("Here's how I worked it out:\n" + "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1)) +
+                  "\n\nEverything came from your campus records, through the same permission checks as the screens.")
+    else:
+        reply.say("I read that directly from your campus records"
+                  + (f" ({', '.join(checked)})" if checked else "")
+                  + ", through the same permission checks as the screens.")
+
+
 def run_turn(db: Session, user: User, conversation_id: int, text: str, earlier: dict | None,
-             page: str | None = None) -> tuple[Reply, T.Trace]:
-    """`page` is the screen the person is viewing (a /dashboard path). It only
-    focuses the attention summary and the suggestions; access is decided by
+             page: str | None = None, previous: dict | None = None) -> tuple[Reply, T.Trace]:
+    """One turn. `earlier` is the previous answer's intent when it asked a
+    question (plus the question itself); it is used only when this message
+    answers that question. `previous` is the previous answer of this
+    conversation (its category, tool, steps and text, and the question it
+    answered), for follow-ups like "Are you sure?". Both come from the same
+    conversation, which belongs to one user and campus. `page` is the screen
+    the person is viewing (a /dashboard path): supporting context only, used
+    when the message refers to "this screen" or "here"; access is decided by
     the user's own role and permissions, never by the page."""
+    reply, trace = _turn(db, user, conversation_id, text, earlier, page, previous)
+    reply.plan = steps_for(reply, trace)
+    return reply, trace
+
+
+def _turn(db: Session, user: User, conversation_id: int, text: str, earlier: dict | None,
+          page: str | None, previous: dict | None) -> tuple[Reply, T.Trace]:
+    from app.agent import answers, planner
+    from app.agent import conversation as conv
+    from app.agent.intent import understand
+
     trace = T.Trace(db, user, conversation_id)
     today = campus_today()
-    intent = understand(db, user, text, today, earlier, trace)
+
+    # 1. Conversation is answered here without reading records or calling a
+    #    model, and any question left from an earlier turn is dropped (a
+    #    follow-up about it keeps it).
+    kind = conv.small_talk(text)
+    if kind:
+        reply = Reply(Intent(reader="local", category=conv.CATEGORY_OF_KIND[kind]))
+        reply.page = page
+        trace.record("understand", "small_talk", {"text": text[:200]}, {"kind": kind})
+        if kind in conv.FOLLOW_UPS:
+            follow_up(trace, reply, kind, text, previous, page, today)
+        else:
+            converse(reply, kind, text, user)
+        return reply, trace
+    text = conv.without_greeting(text)               # "Hi, show low stock" -> "show low stock"
+
+    # 2. The answer to "Which item should I investigate?" continues that job.
+    if answers_pending(db, user, text, today, earlier):
+        intent = understand(db, user, text, today, trace, workflow="stock_difference", earlier=earlier)
+        intent.category = conv.category_of("stock_difference")
+        reply = Reply(intent)
+        reply.page = page
+        run_workflow(trace, reply, today, text, page)
+        not_repeated(reply, earlier)
+        trace.record("plan", "reply", {"workflow": intent.workflow}, {"status": reply.status,
+                                                                         "proposals": len(reply.proposals)})
+        return reply, trace
+
+    # 3. Everything else is planned once (Gemini or the rules). A pending
+    #    approval-request question is passed on only so that an answer can
+    #    fill it; a new request replaces it.
+    pending = earlier if earlier and earlier.get("tool") else None
+    planned = planner.plan(db, user, text, today, pending, trace)
+    notes = planned.notes if planned else []
+    if planned is not None and planned.tool in ("conversation", "general_question"):
+        kind = planned.args.get("kind")
+        reply = Reply(Intent(reader=planned.reader, notes=list(notes),
+                             category=conv.CATEGORY_OF_KIND.get(kind, conv.GENERAL_KNOWLEDGE)))
+        reply.page = page
+        if planned.tool == "general_question" or kind == "OTHER":
+            general_answer(trace, reply, text, planning_failed=bool(notes), chat=kind == "OTHER")
+        elif kind in conv.FOLLOW_UPS:
+            follow_up(trace, reply, kind, text, previous, page, today)
+        else:
+            converse(reply, kind, text, user)
+        return reply, trace
+    if planned is not None and planned.tool not in planner.WORKFLOW_TOOLS:
+        reply = Reply(Intent(workflow="ops", reader=planned.reader, tool=planned.tool, args=planned.args,
+                             category=conv.category_of(planned.tool, planned.args), notes=list(notes)))
+        reply.page = page
+        try:
+            with db.begin_nested():
+                try:
+                    answers.run(trace, reply, planned)
+                except T.ToolDenied:
+                    deny(reply, "the records this needs")
+                except HTTPException as exc:
+                    reply.status = "error"
+                    reply.say(f"The application refused this step: {exc.detail}")
+        except Exception:  # noqa: BLE001 - logged; the person gets a clear answer
+            logger.exception("Kitchen Copilot turn failed in conversation %s", conversation_id)
+            reply.proposals.clear()
+            trace.steps[:] = [s for s in trace.steps if s in db]
+            reply.status = "error"
+            reply.text = ["I could not finish this request because of an internal error. Nothing was changed; "
+                          "please try again."]
+        not_repeated(reply, earlier)
+        trace.record("plan", "reply", {"workflow": "ops", "tool": planned.tool}, {"status": reply.status,
+                                                                                   "proposals": len(reply.proposals)})
+        return reply, trace
+
+    workflow = planned.tool if planned is not None and planned.tool != "unclear" else None
+    intent = understand(db, user, text, today, trace, workflow=workflow,
+                        reader=planned.reader if planned is not None else "rules")
+    intent.notes.extend(notes)
     reply = Reply(intent)
     reply.page = page
     if not intent.workflow:
-        reply.status = "needs_info"
-        reply.say(HELP)
-        label, _keys = page_focus(page)
-        reply.choices = [{"label": "What needs attention" + (" here" if label else ""),
-                          "text": "What needs attention" + (" on this screen?" if label else " today?")},
-                         {"label": "Plan and procure", "text": "Plan tomorrow's lunch and tell me what to buy"},
-                         {"label": "Explain spending", "text": "Why did spending change this month?"},
-                         {"label": "Stock difference", "text": "Investigate a stock count difference"}]
+        clarify(reply, page, earlier)
         return reply, trace
-    try:
-        if intent.workflow == "attention":
-            attention(trace, reply, page)
-        elif intent.workflow == "plan_procure":
-            plan_procure(trace, reply, today)
-        elif intent.workflow == "explain_spending":
-            explain_spending(trace, reply, today)
-        else:
-            stock_difference(trace, reply, today, text)
-    except T.ToolDenied:
-        deny(reply, "the records this needs")
-    except HTTPException as exc:
-        reply.status = "error"
-        reply.say(f"The application refused this step: {exc.detail}")
+    intent.category = conv.category_of(intent.workflow)
+    run_workflow(trace, reply, today, text, page)
     trace.record("plan", "reply", {"workflow": intent.workflow}, {"status": reply.status,
                                                                      "proposals": len(reply.proposals)})
     return reply, trace

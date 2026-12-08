@@ -38,9 +38,10 @@ from app.models.daily_menus import MEAL_TYPES, DailyMenu
 from app.models.master_data import Category, Item, Supplier, Unit
 from app.models.purchases import GoodsReceipt, GoodsReceiptItem, Purchase, PurchaseItem
 from app.models.stock import KitchenIssue, KitchenIssueItem
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.services import campus_media, stock_ledger
 from app.services.attachment_storage import AttachmentStorage, get_attachment_storage
+from app.services.alerts import evaluate_after_change
 from app.services.stock_ledger import Posting
 
 router = APIRouter(prefix="/api/simple", tags=["Simplified operations"])
@@ -169,6 +170,99 @@ def resolve_unit(db: Session, user: User, choice: str) -> Unit:
 # ITEMS
 # ============================================================
 
+# ============================================================
+# CATEGORIES (Items > Manage Categories)
+# ============================================================
+
+class CategoryFields(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    description: str | None = Field(default=None, max_length=500)
+    is_active: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def clean_name(cls, v):
+        v = tidy(v) or ""
+        if len(v) < 2:
+            raise ValueError("Enter a category name of at least 2 characters.")
+        return v
+
+    @field_validator("description")
+    @classmethod
+    def clean_description(cls, v):
+        return tidy(v)
+
+
+def category_out(c: Category, counts: dict, emojis: dict) -> dict:
+    return {"id": c.id, "name": c.name, "description": c.description, "is_active": c.is_active is not False,
+            "item_count": counts.get(c.id, 0), "item_emoji": emojis.get(c.id)}
+
+
+def category_stats(db: Session, campus_id: int) -> tuple[dict, dict]:
+    counts = dict(db.query(Item.category_id, func.count(Item.id)).filter(Item.campus_id == campus_id)
+                  .group_by(Item.category_id))
+    emojis: dict = {}
+    for category_id, emoji, n in (db.query(Item.category_id, Item.emoji, func.count(Item.id))
+                                  .filter(Item.campus_id == campus_id, Item.emoji.isnot(None))
+                                  .group_by(Item.category_id, Item.emoji).order_by(func.count(Item.id).desc())):
+        emojis.setdefault(category_id, emoji)
+    return counts, emojis
+
+
+def check_category_name(db: Session, user: User, name: str, own_id: int | None = None) -> None:
+    query = db.query(Category.id).filter(Category.campus_id == user.campus_id, func.lower(Category.name) == name.lower())
+    if own_id:
+        query = query.filter(Category.id != own_id)
+    if query.first():
+        raise HTTPException(status_code=409, detail=f"A category named {name} already exists.")
+
+
+@router.get("/categories")
+def list_categories(db: Session = Depends(get_db), user: User = Depends(needs(any_of=PICK_ITEMS))):
+    counts, emojis = category_stats(db, user.campus_id)
+    rows = db.query(Category).filter(Category.campus_id == user.campus_id).order_by(
+        Category.is_active.desc(), func.lower(Category.name)).all()
+    return {"items": [category_out(c, counts, emojis) for c in rows]}
+
+
+@router.post("/categories", status_code=201)
+def create_category(payload: CategoryFields, db: Session = Depends(get_db), user: User = Depends(needs("inventory.create"))):
+    check_category_name(db, user, payload.name)
+    category = Category(campus_id=user.campus_id, **payload.model_dump())
+    db.add(category)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=f"A category named {payload.name} already exists.") from None
+    record_audit(db, user, "CREATE", "CATEGORY", category.id, payload.model_dump())
+    db.commit()
+    return category_out(category, {}, {})
+
+
+@router.put("/categories/{category_id}")
+def update_category(category_id: int, payload: CategoryFields, db: Session = Depends(get_db),
+                    user: User = Depends(needs("inventory.update"))):
+    """Renames, describes, activates or deactivates. Categories are never
+    deleted here: items keep their category, and an inactive category is
+    no longer offered for new items."""
+    category = db.query(Category).filter(Category.id == category_id, Category.campus_id == user.campus_id).with_for_update().first()
+    if not category:
+        raise HTTPException(status_code=404, detail="Category not found")
+    check_category_name(db, user, payload.name, own_id=category.id)
+    before = {"name": category.name, "description": category.description, "is_active": category.is_active}
+    category.name, category.description, category.is_active = payload.name, payload.description, payload.is_active
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=f"A category named {payload.name} already exists.") from None
+    record_audit(db, user, "UPDATE", "CATEGORY", category.id, {"before": before, "after": payload.model_dump()})
+    db.commit()
+    counts, emojis = category_stats(db, user.campus_id)
+    return category_out(category, counts, emojis)
+
+
 class ItemFields(BaseModel):
     name: str = Field(min_length=2, max_length=150)
     category_id: int = Field(gt=0)
@@ -233,9 +327,10 @@ def list_items(q: str | None = Query(default=None, max_length=100), category_id:
 
 
 def check_item_fields(db: Session, user: User, payload: ItemFields, own_id: int | None = None):
-    category = db.query(Category).filter(Category.id == payload.category_id, Category.campus_id == user.campus_id,
-                                         Category.is_active.is_(True)).first()
-    if not category:
+    category = db.query(Category).filter(Category.id == payload.category_id, Category.campus_id == user.campus_id).first()
+    keeps_own = own_id is not None and category is not None and db.query(Item.id).filter(
+        Item.id == own_id, Item.category_id == category.id).first() is not None
+    if not category or (category.is_active is False and not keeps_own):
         raise HTTPException(status_code=422, detail="Choose an active category.")
     clash = db.query(Item.id).filter(Item.campus_id == user.campus_id, func.lower(Item.name) == payload.name.lower())
     if own_id:
@@ -484,17 +579,27 @@ class PurchaseLineIn(BaseModel):
 class RecordPurchase(BaseModel):
     supplier_id: int = Field(gt=0)
     purchase_date: date
-    invoice_number: str = Field(min_length=1, max_length=100)
+    # Optional (1 Dec 2026). Without one, the purchase is stored with the
+    # internal reference NO-INVOICE-<purchase id> (the column is required and
+    # unique per supplier) and the API reports invoice_number as null.
+    invoice_number: str | None = Field(default=None, max_length=100)
     notes: str | None = Field(default=None, max_length=500)
     lines: list[PurchaseLineIn] = Field(min_length=1, max_length=100)
 
     @field_validator("invoice_number")
     @classmethod
     def clean_invoice(cls, v):
-        v = " ".join(v.split())
-        if not v:
-            raise ValueError("Enter the invoice number.")
-        return v
+        v = " ".join((v or "").split())
+        if v.upper().startswith(NO_INVOICE):
+            raise ValueError(f"Invoice numbers starting with {NO_INVOICE} are reserved.")
+        return v or None
+
+
+NO_INVOICE = "NO-INVOICE-"
+
+
+def shown_invoice(number: str | None) -> str | None:
+    return None if not number or number.startswith(NO_INVOICE) else number
 
 
 @router.post("/purchases", status_code=201)
@@ -510,8 +615,9 @@ def record_purchase(payload: RecordPurchase, db: Session = Depends(get_db),
                                          Supplier.is_active.is_(True)).first()
     if not supplier:
         raise HTTPException(status_code=422, detail="Choose an active supplier.")
-    if db.query(Purchase.id).filter(Purchase.campus_id == user.campus_id, Purchase.supplier_id == supplier.id,
-                                    func.lower(Purchase.invoice_number) == payload.invoice_number.lower()).first():
+    if payload.invoice_number and db.query(Purchase.id).filter(
+            Purchase.campus_id == user.campus_id, Purchase.supplier_id == supplier.id,
+            func.lower(Purchase.invoice_number) == payload.invoice_number.lower()).first():
         raise HTTPException(status_code=409, detail="This invoice number is already recorded for this supplier.")
     if any(line.new_item for line in payload.lines) and not user_has_permission(db, user, "inventory.create"):
         raise HTTPException(status_code=403, detail="You cannot add new items.")
@@ -541,11 +647,17 @@ def record_purchase(payload: RecordPurchase, db: Session = Depends(get_db),
 
         totals = [(line.quantity * line.unit_rate).quantize(Decimal("0.01")) for line in payload.lines]
         subtotal = sum(totals, Decimal("0"))
-        purchase = Purchase(campus_id=user.campus_id, supplier_id=supplier.id, invoice_number=payload.invoice_number,
+        from uuid import uuid4
+
+        purchase = Purchase(campus_id=user.campus_id, supplier_id=supplier.id,
+                            invoice_number=payload.invoice_number or f"{NO_INVOICE}TMP-{uuid4().hex}",
                             purchase_date=payload.purchase_date, subtotal=subtotal, discount=0, extra_charges=0,
                             grand_total=subtotal, remarks=tidy(payload.notes), status="DRAFT", created_by=user.id)
         db.add(purchase)
         db.flush()
+        if not payload.invoice_number:
+            purchase.invoice_number = f"{NO_INVOICE}{purchase.id}"
+            db.flush()
         now = datetime.now(timezone.utc)
         receipt = GoodsReceipt(campus_id=user.campus_id, purchase_id=purchase.id, receipt_date=payload.purchase_date,
                                status="ACCEPTED", remarks="Received in full with the purchase.", accepted_by=user.id,
@@ -583,6 +695,7 @@ def record_purchase(payload: RecordPurchase, db: Session = Depends(get_db),
     except HTTPException:
         db.rollback()
         raise
+    evaluate_after_change(db, user.campus_id, "stock")
     return purchase_detail(db, user, purchase.id)
 
 
@@ -594,7 +707,8 @@ def purchase_detail(db: Session, user: User, purchase_id: int) -> dict:
              .join(Item, Item.id == PurchaseItem.item_id).join(Unit, Unit.id == PurchaseItem.unit_id)
              .filter(PurchaseItem.purchase_id == purchase.id).order_by(PurchaseItem.id).all())
     supplier = db.query(Supplier.name).filter(Supplier.id == purchase.supplier_id).scalar()
-    return {"id": purchase.id, "invoice_number": purchase.invoice_number, "purchase_date": purchase.purchase_date.isoformat(),
+    return {"id": purchase.id, "invoice_number": shown_invoice(purchase.invoice_number),
+            "reference": purchase.invoice_number, "purchase_date": purchase.purchase_date.isoformat(),
             "supplier_id": purchase.supplier_id, "supplier_name": supplier, "notes": purchase.remarks,
             "total": money(purchase.grand_total), "created_at": utc_iso(purchase.created_at),
             "lines": [{"item_id": l.item_id, "item_name": name, "quantity": qty(l.quantity), "unit": symbol,
@@ -625,7 +739,11 @@ def list_recorded_purchases(date_from: date | None = None, date_to: date | None 
 # CONSUMPTION (single item or bulk, recorded and posted at once)
 # ============================================================
 
-ConsumptionType = Literal["BREAKFAST", "LUNCH", "DINNER"]
+# OTHER and the food (a Menu Items entry, kitchen_issues.menu_id, which the
+# detailed issue screen already used): owner request 7 Dec 2026. No schema
+# change: consumption_type is a free 20-character column without a check.
+ConsumptionType = Literal["BREAKFAST", "LUNCH", "SNACK", "DINNER", "OTHER"]
+MEAL_LABELS = {"BREAKFAST": "Breakfast", "LUNCH": "Lunch", "SNACK": "Evening snack", "DINNER": "Dinner", "OTHER": "Other"}
 
 
 class ConsumptionLine(BaseModel):
@@ -636,20 +754,44 @@ class ConsumptionLine(BaseModel):
 class RecordConsumption(BaseModel):
     consumption_date: date
     consumption_type: ConsumptionType
+    menu_id: int | None = Field(default=None, gt=0)
     reference: str | None = Field(default=None, max_length=100)
     notes: str | None = Field(default=None, max_length=500)
     lines: list[ConsumptionLine] = Field(min_length=1, max_length=200)
 
 
-@router.post("/consumption", status_code=201)
-def record_consumption(payload: RecordConsumption, db: Session = Depends(get_db),
-                       user: User = Depends(needs("consumption.create", "consumption.update"))):
-    """A kitchen issue recorded and confirmed in one step. Quantities are in
-    each item's own unit; any quantity above available stock is refused."""
+class RemoveConsumption(BaseModel):
+    reason: str = Field(min_length=3, max_length=300)
+
+    @field_validator("reason")
+    @classmethod
+    def clean_reason(cls, v):
+        v = " ".join(v.split())
+        if len(v) < 3:
+            raise ValueError("Give a short reason.")
+        return v
+
+
+def check_food(db: Session, user: User, menu_id: int | None):
+    """The food must be an active Menu Items entry of the user's campus."""
+    if menu_id is None:
+        return None
+    from app.models.master_data import Menu
+
+    menu = db.query(Menu).filter(Menu.id == menu_id, Menu.campus_id == user.campus_id).first()
+    if not menu or menu.is_active is False:
+        raise HTTPException(status_code=422, detail="Choose a food from this campus's active menu items.")
+    return menu
+
+
+def post_consumption(db: Session, user: User, payload: RecordConsumption, now: datetime, extra_audit: dict | None = None):
+    """Creates, confirms and posts one consumption (kitchen issue). The
+    caller commits. Quantities above available stock are refused."""
     from app.api.routes.kitchen import next_number
 
     if payload.consumption_date > campus_today():
         raise HTTPException(status_code=422, detail="The date cannot be in the future.")
+    check_food(db, user, payload.menu_id)
     ids = [l.item_id for l in payload.lines]
     if len(ids) != len(set(ids)):
         raise HTTPException(status_code=422, detail="Each item can appear only once.")
@@ -664,38 +806,66 @@ def record_consumption(payload: RecordConsumption, db: Session = Depends(get_db)
             short.append(f"{item.name} (available {qty(stock.get(item.id, 0))})")
     if short:
         raise HTTPException(status_code=422, detail="More than the available stock: " + ", ".join(short) + ".")
-    now = datetime.now(timezone.utc)
     effective = stock_ledger.document_effective_at(payload.consumption_date, now)
+    seq, number = next_number(db, user.campus_id, KitchenIssue, KitchenIssue.issue_seq, "KI")
+    issue = KitchenIssue(campus_id=user.campus_id, issue_seq=seq, issue_number=number,
+                         issue_date=payload.consumption_date, meal_session_id=None, menu_id=payload.menu_id,
+                         consumption_type=payload.consumption_type, reference=tidy(payload.reference, 100),
+                         remarks=tidy(payload.notes), status="CONFIRMED", created_by=user.id,
+                         confirmed_by=user.id, confirmed_at=now, effective_at=effective)
+    db.add(issue)
+    db.flush()
+    lines = []
+    for line in payload.lines:
+        item = items[line.item_id]
+        row = KitchenIssueItem(campus_id=user.campus_id, issue_id=issue.id, item_id=item.id,
+                               quantity=line.quantity, unit_id=item.standard_unit_id,
+                               conversion_factor=Decimal(1), standard_quantity=line.quantity,
+                               standard_unit_id=item.standard_unit_id)
+        db.add(row)
+        lines.append(row)
+    db.flush()
+    stock_ledger.post(db, user, [Posting(
+        item_id=l.item_id, movement_type="ISSUE", direction=-1, quantity=Decimal(str(l.standard_quantity)),
+        unit_id=l.standard_unit_id, effective_at=effective, source_key=f"ISSUE_ITEM:{l.id}",
+        reference_type="KITCHEN_ISSUE", reference_id=issue.id, remarks=issue.remarks) for l in lines])
+    record_audit(db, user, "CREATE", "KITCHEN_ISSUE", issue.id, {
+        "issue_number": number, "issue_date": payload.consumption_date.isoformat(),
+        "consumption_type": payload.consumption_type, "menu_id": payload.menu_id, "reference": issue.reference,
+        "lines": [{"item_id": l.item_id, "quantity": str(l.quantity)} for l in lines],
+        "recorded_with": "consumption", **(extra_audit or {})})
+    record_audit(db, user, "CONFIRM", "KITCHEN_ISSUE", issue.id, {"issue_number": number,
+                                                                 "effective_at": utc_iso(effective)})
+    return issue, lines
+
+
+def withdraw_consumption(db: Session, user: User, issue_id: int, reason: str, now: datetime) -> KitchenIssue:
+    """Takes a confirmed consumption back out of the books: its stock returns
+    through REVERSAL movements (the ledger is never altered) and the record
+    is kept as REVERSED history. Refused while it has a confirmed return."""
+    from app.api.routes.kitchen import lock_issue, reverse_postings
+    from app.models.stock import KitchenReturn
+
+    issue = lock_issue(db, user, issue_id)
+    if issue.status != "CONFIRMED":
+        raise HTTPException(status_code=409, detail="This consumption was already changed or removed. Reload the list.")
+    if db.query(KitchenReturn.id).filter(KitchenReturn.issue_id == issue.id, KitchenReturn.status == "CONFIRMED").first():
+        raise HTTPException(status_code=409, detail="Unused stock was returned against this consumption; reverse that "
+                                                    "return first (Stock Movements).")
+    postings = reverse_postings(db, user.campus_id, "KITCHEN_ISSUE", issue.id, "ISSUE", reason, now)
+    stock_ledger.post(db, user, postings)
+    issue.status, issue.reversed_by, issue.reversed_at, issue.reversal_reason = "REVERSED", user.id, now, reason
+    db.flush()
+    return issue
+
+
+@router.post("/consumption", status_code=201)
+def record_consumption(payload: RecordConsumption, db: Session = Depends(get_db),
+                       user: User = Depends(needs("consumption.create", "consumption.update"))):
+    """A kitchen issue recorded and confirmed in one step. Quantities are in
+    each item's own unit; any quantity above available stock is refused."""
     try:
-        seq, number = next_number(db, user.campus_id, KitchenIssue, KitchenIssue.issue_seq, "KI")
-        issue = KitchenIssue(campus_id=user.campus_id, issue_seq=seq, issue_number=number,
-                             issue_date=payload.consumption_date, meal_session_id=None, menu_id=None,
-                             consumption_type=payload.consumption_type, reference=tidy(payload.reference, 100),
-                             remarks=tidy(payload.notes), status="CONFIRMED", created_by=user.id,
-                             confirmed_by=user.id, confirmed_at=now, effective_at=effective)
-        db.add(issue)
-        db.flush()
-        lines = []
-        for line in payload.lines:
-            item = items[line.item_id]
-            row = KitchenIssueItem(campus_id=user.campus_id, issue_id=issue.id, item_id=item.id,
-                                   quantity=line.quantity, unit_id=item.standard_unit_id,
-                                   conversion_factor=Decimal(1), standard_quantity=line.quantity,
-                                   standard_unit_id=item.standard_unit_id)
-            db.add(row)
-            lines.append(row)
-        db.flush()
-        stock_ledger.post(db, user, [Posting(
-            item_id=l.item_id, movement_type="ISSUE", direction=-1, quantity=Decimal(str(l.standard_quantity)),
-            unit_id=l.standard_unit_id, effective_at=effective, source_key=f"ISSUE_ITEM:{l.id}",
-            reference_type="KITCHEN_ISSUE", reference_id=issue.id, remarks=issue.remarks) for l in lines])
-        record_audit(db, user, "CREATE", "KITCHEN_ISSUE", issue.id, {
-            "issue_number": number, "issue_date": payload.consumption_date.isoformat(),
-            "consumption_type": payload.consumption_type, "reference": issue.reference,
-            "lines": [{"item_id": l.item_id, "quantity": str(l.quantity)} for l in lines],
-            "recorded_with": "consumption"})
-        record_audit(db, user, "CONFIRM", "KITCHEN_ISSUE", issue.id, {"issue_number": number,
-                                                                     "effective_at": utc_iso(effective)})
+        issue, lines = post_consumption(db, user, payload, datetime.now(timezone.utc))
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -703,12 +873,85 @@ def record_consumption(payload: RecordConsumption, db: Session = Depends(get_db)
     except HTTPException:
         db.rollback()
         raise
-    return {"id": issue.id, "number": number, "lines": len(lines)}
+    evaluate_after_change(db, user.campus_id, "stock")
+    return {"id": issue.id, "number": issue.issue_number, "lines": len(lines)}
+
+
+@router.put("/consumption/{issue_id}")
+def edit_consumption(issue_id: int, payload: RecordConsumption, db: Session = Depends(get_db),
+                     user: User = Depends(needs("consumption.create", "consumption.update"))):
+    """Edit (owner request 7 Dec 2026). A posted consumption is never
+    rewritten: the old record is reversed (its stock comes back) and the
+    corrected one is posted in the same transaction, so stock always agrees
+    with the ledger. Both stay in the history and the audit log links them."""
+    now = datetime.now(timezone.utc)
+    try:
+        old = withdraw_consumption(db, user, issue_id, "Edited", now)
+        issue, lines = post_consumption(db, user, payload, now, {"replaces": old.issue_number})
+        old.reversal_reason = f"Edited; replaced by {issue.issue_number}"
+        record_audit(db, user, "UPDATE", "KITCHEN_ISSUE", old.id, {
+            "issue_number": old.issue_number, "replaced_by": issue.issue_number, "replaced_by_id": issue.id,
+            "recorded_with": "consumption"})
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="The change could not be saved. Reload and try again.") from None
+    except HTTPException:
+        db.rollback()
+        raise
+    evaluate_after_change(db, user.campus_id, "stock")
+    return {"id": issue.id, "number": issue.issue_number, "replaces": old.issue_number, "lines": len(lines)}
+
+
+@router.post("/consumption/{issue_id}/remove")
+def remove_consumption(issue_id: int, payload: RemoveConsumption, db: Session = Depends(get_db),
+                       user: User = Depends(needs("consumption.read"))):
+    """Delete (owner request 7 Dec 2026), ADMIN and KITCHEN_MANAGER only:
+    the stock comes back and the record leaves the list, but it stays in the
+    database as REVERSED history with the reason, like any reversed issue."""
+    if user.role not in (UserRole.ADMIN, UserRole.KITCHEN_MANAGER):
+        raise HTTPException(status_code=403, detail="Only an Admin or Kitchen Manager can delete a consumption record.")
+    now = datetime.now(timezone.utc)
+    try:
+        issue = withdraw_consumption(db, user, issue_id, payload.reason, now)
+        record_audit(db, user, "DELETE", "KITCHEN_ISSUE", issue.id, {
+            "issue_number": issue.issue_number, "reason": payload.reason, "stock_reversed": True,
+            "recorded_with": "consumption"})
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="This consumption was already removed.") from None
+    except HTTPException:
+        db.rollback()
+        raise
+    evaluate_after_change(db, user.campus_id, "stock")
+    return {"id": issue.id, "number": issue.issue_number, "status": issue.status}
+
+
+@router.get("/consumption/foods")
+def consumption_foods(on: date | None = None, meal: ConsumptionType | None = None, db: Session = Depends(get_db),
+                      user: User = Depends(needs(any_of=("consumption.create", "consumption.update", "consumption.read")))):
+    """The campus's active Menu Items, those on that day's menu for that meal
+    first (matched by name), so a food is picked rather than retyped."""
+    from app.models.daily_menus import DailyMenu
+    from app.models.master_data import Menu
+
+    planned: set[str] = set()
+    if on and meal:
+        for (names,) in db.query(DailyMenu.items).filter(DailyMenu.campus_id == user.campus_id, DailyMenu.menu_date == on,
+                                                         DailyMenu.meal_type == meal):
+            planned |= {" ".join(str(n).split()).lower() for n in (names or [])}
+    foods = db.query(Menu.id, Menu.name).filter(Menu.campus_id == user.campus_id, Menu.is_active.isnot(False)).all()
+    rows = [{"id": i, "name": n, "on_menu": " ".join(n.split()).lower() in planned} for i, n in foods]
+    rows.sort(key=lambda r: (not r["on_menu"], r["name"].lower()))
+    return {"items": rows}
 
 
 @router.get("/consumption")
 def list_consumption(date_from: date | None = None, date_to: date | None = None, limit: int = Query(default=30, ge=1, le=200),
                      db: Session = Depends(get_db), user: User = Depends(needs("consumption.read"))):
+    from app.models.master_data import MealSession, Menu
+
     query = (db.query(KitchenIssue).options(undefer(KitchenIssue.consumption_type), undefer(KitchenIssue.reference))
              .filter(KitchenIssue.campus_id == user.campus_id, KitchenIssue.status == "CONFIRMED"))
     if date_from:
@@ -721,22 +964,38 @@ def list_consumption(date_from: date | None = None, date_to: date | None = None,
              .filter(KitchenIssueItem.issue_id.in_([i.id for i in issues] or [0])).all())
     by_issue: dict[int, list] = {}
     for l, name, symbol in lines:
-        by_issue.setdefault(l.issue_id, []).append({"item_name": name, "quantity": qty(l.quantity), "unit": symbol})
-    from app.models.master_data import MealSession
-
+        by_issue.setdefault(l.issue_id, []).append({"item_id": l.item_id, "item_name": name, "quantity": qty(l.quantity),
+                                                    "unit": symbol})
     sessions = dict(db.query(MealSession.id, MealSession.name).filter(
         MealSession.id.in_({i.meal_session_id for i in issues if i.meal_session_id} or {0})))
-    return {"items": [{"id": i.id, "number": i.issue_number, "date": i.issue_date.isoformat(),
+    foods = dict(db.query(Menu.id, Menu.name).filter(Menu.campus_id == user.campus_id,
+                                                     Menu.id.in_({i.menu_id for i in issues if i.menu_id} or {0})))
+    people = dict(db.query(User.id, User.full_name).filter(User.campus_id == user.campus_id))
+    manager = user.role in (UserRole.ADMIN, UserRole.KITCHEN_MANAGER)
+    can_edit = manager or (user_has_permission(db, user, "consumption.create")
+                           and user_has_permission(db, user, "consumption.update"))
+    return {"can_edit": can_edit, "can_delete": manager,
+            "items": [{"id": i.id, "number": i.issue_number, "date": i.issue_date.isoformat(),
                        "type": i.consumption_type or (sessions.get(i.meal_session_id) or "").upper() or None,
-                       "reference": i.reference, "notes": i.remarks, "lines": by_issue.get(i.id, [])} for i in issues]}
+                       "menu_id": i.menu_id, "food": foods.get(i.menu_id),
+                       "reference": i.reference, "notes": i.remarks, "recorded_by": people.get(i.created_by),
+                       "lines": by_issue.get(i.id, [])} for i in issues]}
 
 
 # ============================================================
 # MENUS (dated)
 # ============================================================
 
+def snack_ready(db: Session, meal_type: str) -> None:
+    """Snack is accepted from migration d9f1b3a7c5e2 (M5) on."""
+    from app.services.alerts import alerts_ready
+
+    if meal_type == "SNACK" and not alerts_ready(db):
+        raise HTTPException(status_code=503, detail="Snack needs database migration d9f1b3a7c5e2, which is awaiting "
+                                                    "authorization.")
+
 class MenuFields(BaseModel):
-    meal_type: Literal["BREAKFAST", "LUNCH", "DINNER"]
+    meal_type: Literal["BREAKFAST", "LUNCH", "SNACK", "DINNER"]
     menu_date: date
     items: list[str] = Field(min_length=1, max_length=50)
     description: str | None = Field(default=None, max_length=1000)
@@ -759,6 +1018,27 @@ class MenuFields(BaseModel):
         return v.strip() or None if v else None
 
 
+MEAL_NAMES = {"BREAKFAST": "Breakfast", "LUNCH": "Lunch", "SNACK": "Snacks", "DINNER": "Dinner"}
+
+
+def menu_taken(db: Session, campus_id: int, menu_date: date, meal_type: str, except_id: int | None = None) -> None:
+    """One menu per campus, date and meal session (M7, unique index
+    uq_daily_menus_campus_date_meal); this gives the readable refusal."""
+    query = db.query(DailyMenu.id).filter(DailyMenu.campus_id == campus_id, DailyMenu.menu_date == menu_date,
+                                          DailyMenu.meal_type == meal_type)
+    if except_id:
+        query = query.filter(DailyMenu.id != except_id)
+    if query.first():
+        raise HTTPException(status_code=409, detail=(
+            f"A {MEAL_NAMES[meal_type]} menu for {menu_date.strftime('%d %b %Y')} already exists. Edit that menu instead."))
+
+
+def menu_clash(payload) -> HTTPException:
+    return HTTPException(status_code=409, detail=(
+        f"A {MEAL_NAMES[payload.meal_type]} menu for {payload.menu_date.strftime('%d %b %Y')} was saved at the same "
+        "time. Reload and edit that menu instead."))
+
+
 def menu_out(m: DailyMenu, names: dict) -> dict:
     return {"id": m.id, "meal_type": m.meal_type, "menu_date": m.menu_date.isoformat(), "items": m.items,
             "description": m.description, "created_by_name": names.get(m.created_by),
@@ -771,7 +1051,7 @@ def user_names(db: Session, ids) -> dict[int, str]:
 
 @router.get("/menus")
 def list_menus(date_from: date | None = None, date_to: date | None = None,
-               meal_type: Literal["BREAKFAST", "LUNCH", "DINNER"] | None = None,
+               meal_type: Literal["BREAKFAST", "LUNCH", "SNACK", "DINNER"] | None = None,
                q: str | None = Query(default=None, max_length=100),
                page: int = Query(default=1, ge=1), page_size: int = Query(default=20, ge=1, le=100),
                db: Session = Depends(get_db), user: User = Depends(needs("menu.read"))):
@@ -795,27 +1075,39 @@ def list_menus(date_from: date | None = None, date_to: date | None = None,
 
 @router.post("/menus", status_code=201)
 def create_menu(payload: MenuFields, db: Session = Depends(get_db), user: User = Depends(needs("menu.create"))):
-    menu = DailyMenu(campus_id=user.campus_id, meal_type=payload.meal_type, menu_date=payload.menu_date,
-                     items=payload.items, description=payload.description, created_by=user.id)
-    db.add(menu)
-    db.flush()
-    record_audit(db, user, "CREATE", "DAILY_MENU", menu.id, payload.model_dump(mode="json"))
-    db.commit()
+    snack_ready(db, payload.meal_type)
+    menu_taken(db, user.campus_id, payload.menu_date, payload.meal_type)
+    try:
+        menu = DailyMenu(campus_id=user.campus_id, meal_type=payload.meal_type, menu_date=payload.menu_date,
+                         items=payload.items, description=payload.description, created_by=user.id)
+        db.add(menu)
+        db.flush()
+        record_audit(db, user, "CREATE", "DAILY_MENU", menu.id, payload.model_dump(mode="json"))
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise menu_clash(payload) from None
     return menu_out(menu, user_names(db, [user.id]))
 
 
 @router.put("/menus/{menu_id}")
 def update_menu(menu_id: int, payload: MenuFields, db: Session = Depends(get_db), user: User = Depends(needs("menu.update"))):
+    snack_ready(db, payload.meal_type)
     menu = db.query(DailyMenu).filter(DailyMenu.id == menu_id, DailyMenu.campus_id == user.campus_id).first()
     if not menu:
         raise HTTPException(status_code=404, detail="Menu not found")
+    menu_taken(db, user.campus_id, payload.menu_date, payload.meal_type, except_id=menu.id)
     before = {"meal_type": menu.meal_type, "menu_date": menu.menu_date.isoformat(), "items": menu.items,
               "description": menu.description}
     menu.meal_type, menu.menu_date, menu.items, menu.description = (payload.meal_type, payload.menu_date,
                                                                      payload.items, payload.description)
     menu.updated_at = datetime.now(timezone.utc)
     record_audit(db, user, "UPDATE", "DAILY_MENU", menu.id, {"before": before, "after": payload.model_dump(mode="json")})
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise menu_clash(payload) from None
     return menu_out(menu, user_names(db, [menu.created_by]))
 
 

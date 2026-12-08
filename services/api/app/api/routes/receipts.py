@@ -16,6 +16,7 @@ from app.api.routes.master_data import (
 )
 from app.core.clock import campus_timezone, campus_today, utc_iso
 from app.db.session import get_db
+from app.services.operations import sync_after_change
 from app.models.audit_log import AuditLog
 from app.models.master_data import Category, Item, Supplier, Unit
 from app.models.purchases import (
@@ -1159,6 +1160,7 @@ def accept_receipt(
 
         db.commit()
         db.refresh(receipt)
+        sync_after_change(db, user.campus_id)  # system tasks (M8)
 
     except IntegrityError:
         db.rollback()
@@ -1319,6 +1321,7 @@ def cancel_draft_receipt(
         },
     )
     db.commit()
+    sync_after_change(db, user.campus_id)  # system tasks (M8)
     db.refresh(receipt)
     return jsonable_encoder(serialize_receipt(db, receipt))
 

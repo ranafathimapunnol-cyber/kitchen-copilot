@@ -1,7 +1,7 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, Plus, ShoppingCart, Trash2 } from "lucide-react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, ChevronRight, PackagePlus, Plus, ShoppingCart, Trash2 } from "lucide-react";
 
 import { api } from "@/lib/api/client";
 import { ENDPOINTS } from "@/lib/api/endpoints";
@@ -18,6 +18,7 @@ import Button from "@/components/ui/Button";
 import { Card, CardHeader } from "@/components/ui/Card";
 import { Field, SelectInput, TextArea, TextInput } from "@/components/ui/Field";
 import IconButton from "@/components/ui/IconButton";
+import Modal from "@/components/ui/Modal";
 import PageHeader from "@/components/ui/PageHeader";
 import Pagination from "@/components/ui/Pagination";
 import SearchInput from "@/components/ui/SearchInput";
@@ -43,18 +44,25 @@ export default function PurchasesPage() {
     (can(role, permissions, "goods_receipt.create") || can(role, permissions, "inventory.create"));
   const canAddItems = can(role, permissions, "inventory.create");
   const [refreshKey, setRefreshKey] = useState(0);
+  const [open, setOpen] = useState(false);
 
   return (
     <div className="space-y-6 pb-6">
-      <PageHeader eyebrow="Purchasing" icon={ShoppingCart} title="Purchases"
-        description="Record what was bought from each supplier. Saving a purchase adds the items to stock straight away." />
-      {canRecord && <RecordPurchase canAddItems={canAddItems} onSaved={() => setRefreshKey((k) => k + 1)} />}
+      <PageHeader eyebrow="Inventory" icon={ShoppingCart} title="Purchases"
+        description="Record what was bought from each supplier. Recording a purchase adds the items to stock straight away."
+        actions={canRecord ? (
+          <Button icon={<Plus size={16} aria-hidden />} onClick={() => setOpen(true)}>New Purchase</Button>
+        ) : undefined} />
+      {canRecord && open && (
+        <RecordPurchase canAddItems={canAddItems} onCancel={() => setOpen(false)}
+          onSaved={() => { setRefreshKey((k) => k + 1); setOpen(false); }} />
+      )}
       <PurchaseList refreshKey={refreshKey} />
     </div>
   );
 }
 
-function RecordPurchase({ canAddItems, onSaved }: { canAddItems: boolean; onSaved: () => void }) {
+function RecordPurchase({ canAddItems, onSaved, onCancel }: { canAddItems: boolean; onSaved: () => void; onCancel: () => void }) {
   const toast = useToast();
   const [suppliers, setSuppliers] = useState<SimpleSupplier[]>([]);
   const [items, setItems] = useState<SimpleItem[]>([]);
@@ -69,9 +77,9 @@ function RecordPurchase({ canAddItems, onSaved }: { canAddItems: boolean; onSave
   const [lines, setLines] = useState<Line[]>([blankLine()]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const submitting = useRef(false);
 
-  const [optionsKey, setOptionsKey] = useState(0);
-  const loadOptions = useCallback(() => setOptionsKey((k) => k + 1), []);
+  // The modal mounts fresh each time it opens, so the lists are reloaded.
   useEffect(() => {
     let active = true;
     Promise.all([
@@ -89,7 +97,7 @@ function RecordPurchase({ canAddItems, onSaved }: { canAddItems: boolean; onSave
       .catch((err: unknown) => active && setLoadError(errorMessage(err, "Unable to load suppliers and items.")))
       .finally(() => active && setLoading(false));
     return () => { active = false; };
-  }, [canAddItems, optionsKey]);
+  }, [canAddItems]);
 
   const itemById = useMemo(() => new Map(items.map((i) => [String(i.id), i])), [items]);
   const itemOptions = useMemo(() => items.map((i) => ({ value: String(i.id), label: `${i.emoji ? `${i.emoji} ` : ""}${i.name}`,
@@ -101,24 +109,32 @@ function RecordPurchase({ canAddItems, onSaved }: { canAddItems: boolean; onSave
 
   const update = (key: number, patch: Partial<Line>) => setLines((ls) => ls.map((l) => (l.key === key ? { ...l, ...patch } : l)));
 
-  function reset() {
-    setSupplierId(""); setInvoice(""); setNotes(""); setDate(todayISO()); setLines([blankLine()]); setError("");
-  }
+
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
+    if (submitting.current) return;                     // no double submission
     setError("");
     if (!supplierId) { setError("Choose the supplier."); return; }
     const chosen = lines.filter((l) => l.mode === "existing").map((l) => l.item_id);
     if (chosen.some((id) => !id)) { setError("Choose an item on every line, or remove the empty line."); return; }
     if (new Set(chosen).size !== chosen.length) { setError("The same item is on two lines. Combine them into one line."); return; }
+    if (!date) { setError("Choose the purchase date."); return; }
+    if (date > todayISO()) { setError("The purchase date cannot be in the future."); return; }
     if (lines.some((l) => l.mode === "new" && (!l.new_name.trim() || !l.new_category || !l.new_unit))) {
       setError("A new item needs a name, category and unit."); return;
     }
+    if (lines.some((l) => !(Number(l.quantity) > 0) || !/^\d*\.?\d{0,3}$/.test(l.quantity.trim()))) {
+      setError("Enter a quantity above 0 (at most 3 decimals) on every line."); return;
+    }
+    if (lines.some((l) => l.rate.trim() === "" || !(Number(l.rate) >= 0) || !/^\d*\.?\d{0,2}$/.test(l.rate.trim()))) {
+      setError("Enter a price of 0 or more (at most 2 decimals) on every line."); return;
+    }
+    submitting.current = true;
     setBusy(true);
     try {
       const body = {
-        supplier_id: Number(supplierId), purchase_date: date, invoice_number: invoice.trim(), notes: notes.trim() || null,
+        supplier_id: Number(supplierId), purchase_date: date, invoice_number: invoice.trim() || null, notes: notes.trim() || null,
         lines: lines.map((l) => ({
           ...(l.mode === "existing" ? { item_id: Number(l.item_id) }
             : { new_item: { name: l.new_name.trim(), category_id: Number(l.new_category), unit: l.new_unit } }),
@@ -126,33 +142,33 @@ function RecordPurchase({ canAddItems, onSaved }: { canAddItems: boolean; onSave
         })),
       };
       const saved = await api.post<RecordedPurchase>(`${SIMPLE_API}/purchases`, body);
-      toast.success(`Purchase ${saved.invoice_number} saved (${rupees(saved.total)}). Stock updated.`);
-      reset();
-      onSaved();
-      loadOptions();
+      toast.success(`Purchase ${saved.invoice_number ? `${saved.invoice_number} ` : ""}saved (${rupees(saved.total)}). Stock updated.`);
+      onSaved();                                        // closes the modal; its state is discarded
     } catch (err: unknown) {
       setError(errorMessage(err, "Unable to save the purchase."));
     } finally {
+      submitting.current = false;
       setBusy(false);
     }
   }
 
   return (
-    <Card>
-      <CardHeader icon={Plus} iconTone="brand" title="Record purchase" subtitle="One supplier bill. Prices are per unit of each item." />
-      <form onSubmit={submit} className="space-y-5 border-t border-slate-100 p-4 sm:p-5">
+    <Modal open onClose={onCancel} dismissible={!busy} size="xl" title="Record Purchase"
+      description="One supplier bill. Prices are per unit of each item. Recording adds the items to stock.">
+      <form onSubmit={submit} noValidate className="space-y-5">
         {loadError && <Alert tone="error">{loadError}</Alert>}
         {error && <Alert tone="error">{error}</Alert>}
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           <Field label="Supplier" required>
-            {({ id }) => <SearchSelect id={id} value={supplierId} onChange={setSupplierId} options={supplierOptions} required
+            {({ id }) => <SearchSelect id={id} value={supplierId} onChange={(v) => { setSupplierId(v); setError(""); }} options={supplierOptions} required
               placeholder="Choose a supplier…" noun="suppliers" loading={loading} />}
           </Field>
           <Field label="Purchase date" required>
             {({ id }) => <TextInput id={id} type="date" required max={todayISO()} value={date} onChange={(e) => setDate(e.target.value)} />}
           </Field>
-          <Field label="Invoice number" required>
-            {({ id }) => <TextInput id={id} required maxLength={100} value={invoice} placeholder="INV-1024" onChange={(e) => setInvoice(e.target.value)} />}
+          <Field label="Invoice number" hint="Optional.">
+            {({ id, describedBy }) => <TextInput id={id} aria-describedby={describedBy} maxLength={100} value={invoice}
+              onChange={(e) => setInvoice(e.target.value)} />}
           </Field>
         </div>
 
@@ -243,8 +259,14 @@ function RecordPurchase({ canAddItems, onSaved }: { canAddItems: boolean; onSave
               </div>
             );
           })}
-          <Button variant="secondary" size="sm" icon={<Plus size={15} aria-hidden />} onClick={() => setLines((ls) => [...ls, blankLine()])}
-            disabled={lines.length >= 100}>Add another item</Button>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="secondary" size="sm" icon={<Plus size={15} aria-hidden />} onClick={() => setLines((ls) => [...ls, blankLine()])}
+              disabled={lines.length >= 100}>Add</Button>
+            {canAddItems && (
+              <Button variant="secondary" size="sm" icon={<PackagePlus size={15} aria-hidden />}
+                onClick={() => setLines((ls) => [...ls, { ...blankLine(), mode: "new" }])} disabled={lines.length >= 100}>New Item</Button>
+            )}
+          </div>
         </div>
 
         <Field label="Notes">
@@ -252,14 +274,14 @@ function RecordPurchase({ canAddItems, onSaved }: { canAddItems: boolean; onSave
         </Field>
 
         <div className="flex flex-col gap-3 border-t border-slate-100 pt-4 sm:flex-row sm:items-center sm:justify-between">
-          <p className="text-sm text-slate-600">Purchase total <span className="ml-2 font-display text-2xl font-medium text-slate-900 tabular-nums">{rupees(total)}</span></p>
+          <p className="text-sm text-slate-600">Grand total <span className="ml-2 font-display text-2xl font-medium text-slate-900 tabular-nums">{rupees(total)}</span></p>
           <div className="flex gap-2">
-            <Button variant="secondary" onClick={reset} disabled={busy}>Clear</Button>
-            <Button type="submit" loading={busy} disabled={loading}>Save purchase</Button>
+            <Button variant="secondary" onClick={onCancel} disabled={busy}>Cancel</Button>
+            <Button type="submit" loading={busy} disabled={loading || busy}>Record Purchase</Button>
           </div>
         </div>
       </form>
-    </Card>
+    </Modal>
   );
 }
 
@@ -319,10 +341,10 @@ function PurchaseList({ refreshKey }: { refreshKey: number }) {
                     <TR>
                       <TD className="w-10">
                         <IconButton size="sm" icon={open === p.id ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
-                          label={`${open === p.id ? "Hide" : "Show"} items of ${p.invoice_number}`} onClick={() => setOpen(open === p.id ? null : p.id)} />
+                          label={`${open === p.id ? "Hide" : "Show"} items of ${p.invoice_number ?? `purchase ${p.id}`}`} onClick={() => setOpen(open === p.id ? null : p.id)} />
                       </TD>
                       <TD>{formatDay(p.purchase_date)}</TD>
-                      <TD className="font-medium text-slate-900">{p.invoice_number}</TD>
+                      <TD className="font-medium text-slate-900">{p.invoice_number ?? <span className="font-normal text-slate-400">No invoice</span>}</TD>
                       <TD>{p.supplier_name ?? "—"}</TD>
                       <TD align="right">{p.lines.length}</TD>
                       <TD align="right" className="font-medium tabular-nums">{rupees(p.total)}</TD>

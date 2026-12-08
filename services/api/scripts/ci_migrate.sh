@@ -9,6 +9,12 @@
 #   e2b7c4d9a5f1 (M2) needs KC_AUTHORIZE_MIGRATION=e2b7c4d9a5f1
 #   a7d3e9b1c4f2 (M3) needs KC_AUTHORIZE_MIGRATION=a7d3e9b1c4f2
 #   c3e8a5f1b7d9 (M4) needs KC_AUTHORIZE_MIGRATION=c3e8a5f1b7d9
+#   d9f1b3a7c5e2 (M5) needs KC_AUTHORIZE_MIGRATION=d9f1b3a7c5e2
+#   f6b2d8e4a1c9 (M6) needs KC_AUTHORIZE_MIGRATION=f6b2d8e4a1c9
+#   a1f5c7e3b9d2 (M7) needs KC_AUTHORIZE_MIGRATION=a1f5c7e3b9d2
+#   b2c6d8f0a4e1 (M8) needs KC_AUTHORIZE_MIGRATION=b2c6d8f0a4e1
+#   c8d4f2a6e1b3 (M9) needs KC_AUTHORIZE_MIGRATION=c8d4f2a6e1b3
+#   d4a7e1c9b2f5 (M10) needs KC_AUTHORIZE_MIGRATION=d4a7e1c9b2f5
 # M2 and M3 share one variable that must equal the revision being applied,
 # so no single "alembic upgrade head" can pass both. This script first proves
 # the guards still refuse, then applies each guarded revision on its own with
@@ -92,6 +98,30 @@ expect_refusal "M4 without KC_AUTHORIZE_MIGRATION" alembic upgrade c3e8a5f1b7d9
 expect_refusal "M4 with M3's value" env KC_AUTHORIZE_MIGRATION=a7d3e9b1c4f2 alembic upgrade c3e8a5f1b7d9
 [ "$(current)" = "a7d3e9b1c4f2" ] || { echo "FAIL: revision moved after a refused M4" >&2; exit 1; }
 KC_AUTHORIZE_MIGRATION=c3e8a5f1b7d9 alembic upgrade c3e8a5f1b7d9
+expect_refusal "M5 without KC_AUTHORIZE_MIGRATION" alembic upgrade d9f1b3a7c5e2
+expect_refusal "M5 with M4's value" env KC_AUTHORIZE_MIGRATION=c3e8a5f1b7d9 alembic upgrade d9f1b3a7c5e2
+[ "$(current)" = "c3e8a5f1b7d9" ] || { echo "FAIL: revision moved after a refused M5" >&2; exit 1; }
+KC_AUTHORIZE_MIGRATION=d9f1b3a7c5e2 alembic upgrade d9f1b3a7c5e2
+expect_refusal "M6 without KC_AUTHORIZE_MIGRATION" alembic upgrade f6b2d8e4a1c9
+expect_refusal "M6 with M5's value" env KC_AUTHORIZE_MIGRATION=d9f1b3a7c5e2 alembic upgrade f6b2d8e4a1c9
+[ "$(current)" = "d9f1b3a7c5e2" ] || { echo "FAIL: revision moved after a refused M6" >&2; exit 1; }
+KC_AUTHORIZE_MIGRATION=f6b2d8e4a1c9 alembic upgrade f6b2d8e4a1c9
+expect_refusal "M7 without KC_AUTHORIZE_MIGRATION" alembic upgrade a1f5c7e3b9d2
+expect_refusal "M7 with M6's value" env KC_AUTHORIZE_MIGRATION=f6b2d8e4a1c9 alembic upgrade a1f5c7e3b9d2
+[ "$(current)" = "f6b2d8e4a1c9" ] || { echo "FAIL: revision moved after a refused M7" >&2; exit 1; }
+KC_AUTHORIZE_MIGRATION=a1f5c7e3b9d2 alembic upgrade a1f5c7e3b9d2
+expect_refusal "M8 without KC_AUTHORIZE_MIGRATION" alembic upgrade b2c6d8f0a4e1
+expect_refusal "M8 with M7's value" env KC_AUTHORIZE_MIGRATION=a1f5c7e3b9d2 alembic upgrade b2c6d8f0a4e1
+[ "$(current)" = "a1f5c7e3b9d2" ] || { echo "FAIL: revision moved after a refused M8" >&2; exit 1; }
+KC_AUTHORIZE_MIGRATION=b2c6d8f0a4e1 alembic upgrade b2c6d8f0a4e1
+expect_refusal "M9 without KC_AUTHORIZE_MIGRATION" alembic upgrade c8d4f2a6e1b3
+expect_refusal "M9 with M8's value" env KC_AUTHORIZE_MIGRATION=b2c6d8f0a4e1 alembic upgrade c8d4f2a6e1b3
+[ "$(current)" = "b2c6d8f0a4e1" ] || { echo "FAIL: revision moved after a refused M9" >&2; exit 1; }
+KC_AUTHORIZE_MIGRATION=c8d4f2a6e1b3 alembic upgrade c8d4f2a6e1b3
+expect_refusal "M10 without KC_AUTHORIZE_MIGRATION" alembic upgrade d4a7e1c9b2f5
+expect_refusal "M10 with M9's value" env KC_AUTHORIZE_MIGRATION=c8d4f2a6e1b3 alembic upgrade d4a7e1c9b2f5
+[ "$(current)" = "c8d4f2a6e1b3" ] || { echo "FAIL: revision moved after a refused M10" >&2; exit 1; }
+KC_AUTHORIZE_MIGRATION=d4a7e1c9b2f5 alembic upgrade d4a7e1c9b2f5
 alembic upgrade head
 
 head=$(alembic heads | awk '{print $1}' | head -1)

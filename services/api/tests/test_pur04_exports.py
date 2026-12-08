@@ -297,8 +297,9 @@ def test_export_entries_stay_out_of_other_users_activity_feed(client, db, world)
 
     for code in ("dashboard.read", "audit.read"):
         grant(db, world.a.staff, world.a.admin, code)
+    # 4 Dec 2026: audit.read is not STAFF-assignable, so an older grant gives STAFF no activity feed at all.
     act_as(client, world.a.staff)
-    feed = client.get("/api/dashboard/overview").json()["activity"]
+    feed = client.get("/api/dashboard/overview").json().get("activity", [])
     assert "PURCHASE_REPORT" not in {e["entity_type"] for e in feed}
 
 

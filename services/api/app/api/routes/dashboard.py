@@ -1,13 +1,14 @@
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import (
     KITCHEN_MANAGER_PERMISSIONS,
-    STAFF_EXCLUDED_PERMISSIONS,
     require_permission,
+    staff_code_effective,
 )
 from app.api.routes.supplier_payments import (
     balance_totals,
@@ -67,8 +68,8 @@ def get_user_permissions(db: Session, user: User) -> set[str]:
             )
             .all()
         )
-        # Purchase-order codes never apply to STAFF (kept rows grant nothing).
-        return {row[0] for row in rows} - STAFF_EXCLUDED_PERMISSIONS
+        # Only assignable codes apply to STAFF; kept rows grant nothing.
+        return {row[0] for row in rows if staff_code_effective(row[0])}
 
     return set()
 
@@ -526,7 +527,7 @@ def dashboard_overview(
         result["kpis"]["below_minimum"] = result["stock"]["below_minimum"]
     if has_permission(permissions, "meal.read"):
         result["meals"] = sections.meals(db, campus_id, today)
-    if role in (UserRole.ADMIN.value, UserRole.KITCHEN_MANAGER.value) and has_permission(permissions, "meal_plan.read"):
+    if role in (UserRole.ADMIN.value, UserRole.KITCHEN_MANAGER.value) and has_permission(permissions, "portion_standard.read"):
         result["planning"] = sections.planning(db, campus_id, today)
     if has_permission(permissions, "outsourced_food.read"):
         result["outsourced"] = sections.outsourced(db, campus_id, today, can_purchases)
@@ -641,3 +642,143 @@ def dashboard_overview(
         ]
 
     return result
+
+
+# ============================================================
+# ANALYTICS (1 Dec 2026): date-range charts for the home dashboard
+# ============================================================
+
+@router.get("/analytics")
+def dashboard_analytics(
+    date_from: date | None = Query(default=None),
+    date_to: date | None = Query(default=None),
+    category_id: int | None = Query(default=None, gt=0),
+    supplier_id: int | None = Query(default=None, gt=0),
+    item_id: int | None = Query(default=None, gt=0),
+    meal_session_id: int | None = Query(default=None, gt=0),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("dashboard.read")),
+):
+    """One read-only, campus-scoped request for the dashboard charts. Each
+    section appears only with the permission that already guards its data;
+    the default range is the last 30 days, at most 366."""
+    from app.services import dashboard_analytics as da
+    from app.services.alerts import alerts_ready
+
+    today = campus_today()
+    end = date_to or today
+    start = date_from or end - timedelta(days=29)
+    if start > end:
+        raise HTTPException(status_code=422, detail="The start date must be on or before the end date.")
+    if (end - start).days > 365:
+        raise HTTPException(status_code=422, detail="Choose a range of at most one year.")
+    permissions = get_user_permissions(db, user)
+    role = getattr(user.role, "value", user.role)
+    manager = role in (UserRole.ADMIN.value, UserRole.KITCHEN_MANAGER.value)
+    campus_id = user.campus_id
+    can = lambda code: has_permission(permissions, code)  # noqa: E731
+
+    out: dict = {"range": {"date_from": start.isoformat(), "date_to": end.isoformat(), "days": (end - start).days + 1},
+                 "today": today.isoformat()}
+    if can("headcount.read") or can("meal.read"):
+        out["headcount"] = da.headcount_series(db, campus_id, start, end)
+    if can("inventory.read"):
+        out["inventory_health"] = da.inventory_health(db, campus_id)
+    if can("purchase_bill.read"):
+        out["monthly_spend"] = da.monthly_spend(db, campus_id, end, da.months_between(start, end) if (end - start).days > 62 else 6)
+        out["spend_in_range"] = pa_money(db, campus_id, start, end)
+    if can("consumption.read"):
+        out["consumption"] = da.consumption(db, campus_id, start, end, with_cost=can("purchase_bill.read"))
+    if can("purchase_order.read"):
+        out["purchase_orders"] = da.purchase_orders(db, campus_id)
+    if can("task.read"):
+        out["overdue_tasks"] = da.overdue_tasks(db, campus_id, today, None if manager else user.id)
+    if manager and alerts_ready(db):
+        out["alerts"] = da.alerts(db, campus_id)
+    out.update(dashboard_kpis_sections(db, user, campus_id, start, end, today, can, manager, category_id=category_id,
+                                       supplier_id=supplier_id, item_id=item_id, meal_session_id=meal_session_id))
+    return out
+
+
+def dashboard_kpis_sections(db: Session, user: User, campus_id: int, start: date, end: date, today: date, can,
+                            manager: bool, **filters) -> dict:
+    """KPIs, charts, insights, a plain summary and the filter choices (5 Dec
+    2026). Filters are checked against this campus; a section the user may
+    not read is absent."""
+    from app.models.master_data import Category, Item, MealSession, Supplier
+    from app.services import dashboard_analytics as da
+    from app.services import dashboard_kpis as dk
+
+    category_id, supplier_id = filters.get("category_id"), filters.get("supplier_id")
+    item_id, meal_session_id = filters.get("item_id"), filters.get("meal_session_id")
+    for model, value in ((Category, category_id), (Supplier, supplier_id), (Item, item_id),
+                         (MealSession, meal_session_id)):
+        if value and not db.query(model.id).filter(model.id == value, model.campus_id == campus_id).first():
+            raise HTTPException(status_code=404, detail=f"{model.__name__} filter not found on this campus")
+    bills, orders, stock = can("purchase_bill.read"), can("purchase_order.read"), can("inventory.read")
+    kpis: dict = {}
+    charts: dict = {}
+    if stock:
+        kpis["inventory"] = dk.inventory_kpis(db, campus_id, today, with_cost=bills, category_id=category_id,
+                                              item_id=item_id)
+        charts["stock_by_category"] = dk.stock_by_category(db, campus_id, category_id)
+        charts["stock_vs_minimum"] = dk.stock_vs_minimum(db, campus_id, category_id, item_id)
+        charts["movement_trend"] = dk.movement_trend(db, campus_id, start, end, item_id=item_id, category_id=category_id)
+        charts["frequent_adjustments"] = dk.frequent_adjustments(db, campus_id, start, end)
+    if bills or orders:
+        kpis["purchases"] = dk.purchase_kpis(db, campus_id, start, end, today, with_bills=bills, with_orders=orders,
+                                             supplier_id=supplier_id)
+    if bills:
+        line_filters = {"supplier_id": supplier_id, "category_id": category_id, "item_id": item_id}
+        charts["spend_series"] = dk.spend_series(db, campus_id, start, end, **line_filters)
+        charts["spend_by_supplier"] = dk.spend_by(db, campus_id, start, end, "supplier", **line_filters)
+        charts["spend_by_category"] = dk.spend_by(db, campus_id, start, end, "category", **line_filters)
+    if orders:
+        charts["order_status"] = (kpis.get("purchases") or {}).get("orders")
+    headcount_change = None
+    if can("headcount.read") or can("meal.read"):
+        charts["session_headcount"] = dk.session_headcounts(db, campus_id, start, end, today, meal_session_id)
+        now_days = da.headcount_series(db, campus_id, start, end)["days"]
+        before_days = da.headcount_series(db, campus_id, *dk.previous_period(start, end))["days"]
+        if now_days and before_days:
+            average = lambda days: Decimal(sum(d["count"] or 0 for d in days)) / len(days)  # noqa: E731
+            headcount_change = dk.change(average(now_days), average(before_days))
+        kpis["headcount"] = {"today": charts["session_headcount"]["today"],
+                             "planned_vs_actual": charts["session_headcount"]["planned_vs_actual"],
+                             "change": headcount_change}
+    if can("task.read"):
+        kpis["tasks"] = dk.task_analytics(db, campus_id, start, end, today, user.id, only_own=not manager)
+    allowed = set()
+    if stock:
+        allowed |= {"LOW_STOCK", "EXPIRING", "EXPIRED"}
+    if orders:
+        allowed |= {"OVERDUE_DELIVERY", "NOT_RECEIVED", "DELAYED_DELIVERY"}
+    if manager:
+        allowed |= {"OVERDUE_TASK", "PENDING_APPROVAL"}
+    sections = {"inventory": kpis.get("inventory"), "purchases": kpis.get("purchases"), "tasks": kpis.get("tasks"),
+                "headcount_change": headcount_change}
+    found = dk.insights(db, campus_id, today, sections, allowed)
+    choices: dict = {}
+    if stock or bills:
+        choices["categories"] = [{"id": i, "name": n} for i, n in db.query(Category.id, Category.name).filter(
+            Category.campus_id == campus_id).order_by(func.lower(Category.name))]
+        choices["items"] = [{"id": i, "name": n} for i, n in db.query(Item.id, Item.name).filter(
+            Item.campus_id == campus_id, Item.is_active.is_(True)).order_by(func.lower(Item.name)).limit(500)]
+    if bills or orders:
+        choices["suppliers"] = [{"id": i, "name": n} for i, n in db.query(Supplier.id, Supplier.name).filter(
+            Supplier.campus_id == campus_id).order_by(func.lower(Supplier.name))]
+    if can("headcount.read") or can("meal.read"):
+        choices["meal_sessions"] = [{"id": i, "name": n} for i, n in db.query(MealSession.id, MealSession.name).filter(
+            MealSession.campus_id == campus_id, MealSession.is_active.is_(True)).order_by(MealSession.id)]
+    return {"kpis": kpis, "charts": charts, "insights": found,
+            "summary": dk.summary_text(sections, found),
+            "filters": {"category_id": category_id, "supplier_id": supplier_id, "item_id": item_id,
+                        "meal_session_id": meal_session_id},
+            "filter_choices": choices}
+
+
+def pa_money(db: Session, campus_id: int, start: date, end: date) -> dict:
+    from app.services import purchase_analytics as pa
+
+    totals = pa.bill_totals(db, campus_id, start, end)
+    return {"total": pa.money_text(totals["grand_total"]), "bills": totals["bill_count"]}

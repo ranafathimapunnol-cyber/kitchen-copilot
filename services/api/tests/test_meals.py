@@ -23,7 +23,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from app.core.clock import campus_today
-from app.models import AuditLog, Unit
+from app.models import AuditLog, MealSession, Unit
 from app.models.meals import MealDish, MealLeftover, MealRecord
 from app.models.purchases import GoodsReceipt, Purchase, StockMovement, SupplierPayment, SupplierReturn
 
@@ -656,3 +656,129 @@ def test_units_and_menus_used_by_meal_dishes_are_protected(client, db, kitchen):
 
     assert dimension.status_code == 409 and "meal dishes" in dimension.json()["detail"]
     assert menu.status_code == 409
+
+
+# ============================================================
+# HEADCOUNT PAGE (1 Dec 2026)
+# ============================================================
+
+def test_list_shows_the_counts_behind_the_totals(client, kitchen):
+    a = kitchen.a
+    act_as(client, a.manager)
+    record = created(client, a, counts=(300, 20, 4))
+    set_counts(client, record, expected=(300, 20, 4), actual=(280, 18, 3))
+    created(client, a, session=a.dinner, counts=(250, 15, 0))
+
+    items = {i["id"]: i for i in client.get(MEALS).json()["items"]}
+    lunch = items[record["id"]]
+    assert (lunch["expected_students"], lunch["expected_staff"], lunch["expected_guests"], lunch["expected_total"]) == (300, 20, 4, 324)
+    assert (lunch["actual_students"], lunch["actual_staff"], lunch["actual_guests"], lunch["actual_total"]) == (280, 18, 3, 301)
+    dinner = next(i for i in items.values() if i["id"] != record["id"])
+    assert dinner["actual_students"] is None and dinner["actual_total"] is None
+    assert dinner["meal_session_id"] == a.dinner.id
+
+
+def test_mock_headcount_is_labelled_read_only_and_campus_scoped(client, db, kitchen):
+    a, b = kitchen.a, kitchen.b
+    act_as(client, a.manager)
+    before = db.query(MealRecord).count()
+    params = {"meal_date": today(), "meal_session_id": a.lunch.id}
+    first = ok(client.get(f"{MEALS}/mock-headcount", params=params))
+    assert first["source"] == "MOCK" and first["label"] == "Mock ERP data — demonstration only"
+    assert first["expected_total"] == first["expected_students"] + first["expected_staff"] + first["expected_guests"]
+    assert ok(client.get(f"{MEALS}/mock-headcount", params=params)) == first          # deterministic
+    assert db.query(MealRecord).count() == before                                       # nothing saved
+    act_as(client, b.manager)
+    assert client.get(f"{MEALS}/mock-headcount", params=params).status_code == 404       # other campus's session
+    act_as(client, a.staff)
+    assert client.get(f"{MEALS}/mock-headcount", params=params).status_code == 403       # no meal.create/update
+
+
+# ============================================================
+# Fixed headcount-form sessions (1 Dec 2026): Breakfast, Lunch, Snacks, Dinner
+# ============================================================
+
+def create_fixed(client, key, day=None, counts=(120, 10, 5)):
+    return client.post(MEALS, json={
+        "meal_date": day or today(), "meal_session": key,
+        "expected_students": counts[0], "expected_staff": counts[1], "expected_guests": counts[2],
+    })
+
+
+def test_fixed_session_uses_the_campus_session_and_keeps_duplicate_check(client, db, kitchen):
+    a = kitchen.a
+    act_as(client, a.manager)
+    sessions_before = db.query(MealSession).count()
+
+    record = ok(create_fixed(client, "LUNCH"), 201)
+    assert record["meal_session_id"] == a.lunch.id and record["meal_session_name"] == "Lunch"
+    assert db.query(MealSession).count() == sessions_before                       # nothing new set up
+
+    again = create_fixed(client, "LUNCH")                                         # same date and session
+    assert again.status_code == 409 and "already exists" in again.json()["detail"]
+    by_id = create(client, a)                                                     # the id path sees it too
+    assert by_id.status_code == 409
+
+
+def test_fixed_session_is_set_up_once_for_a_campus_without_one(client, db, kitchen):
+    a = kitchen.a
+    act_as(client, a.manager)
+
+    first = ok(create_fixed(client, "BREAKFAST"), 201)
+    made = db.query(MealSession).filter(MealSession.campus_id == a.campus.id, MealSession.name == "Breakfast").all()
+    assert len(made) == 1 and made[0].is_active and first["meal_session_id"] == made[0].id
+    assert db.query(AuditLog).filter(AuditLog.entity_type == "MEAL_SESSION", AuditLog.entity_id == made[0].id,
+                                     AuditLog.action == "CREATE").count() == 1
+    tomorrow = (campus_today() + timedelta(days=1)).isoformat()
+    second = ok(create_fixed(client, "BREAKFAST", day=tomorrow), 201)
+    assert second["meal_session_id"] == made[0].id                                # reused, not duplicated
+    assert create_fixed(client, "BREAKFAST").status_code == 409
+
+
+def test_snacks_matches_an_existing_evening_snack_session(client, db, kitchen):
+    a = kitchen.a
+    snack = MealSession(campus_id=a.campus.id, name="Evening Snack")
+    db.add(snack)
+    db.commit()
+    act_as(client, a.manager)
+
+    record = ok(create_fixed(client, "SNACKS"), 201)
+    assert record["meal_session_id"] == snack.id and record["meal_session_name"] == "Evening Snack"
+
+
+def test_a_deactivated_fixed_session_is_refused_not_reactivated(client, db, kitchen):
+    b = kitchen.b
+    retired = MealSession(campus_id=b.campus.id, name="dinner", is_active=False)
+    db.add(retired)
+    db.commit()
+    act_as(client, b.manager)
+    before = db.query(MealSession).count()
+
+    refused = create_fixed(client, "DINNER")
+    assert refused.status_code == 422 and "deactivated" in refused.json()["detail"]
+    db.refresh(retired)
+    assert retired.is_active is False and db.query(MealSession).count() == before
+
+
+def test_fixed_session_input_is_validated(client, kitchen):
+    a = kitchen.a
+    act_as(client, a.manager)
+    base = {"meal_date": today(), "expected_students": 1, "expected_staff": 0, "expected_guests": 0}
+    assert client.post(MEALS, json=base).status_code == 422                                   # neither
+    assert client.post(MEALS, json={**base, "meal_session": "LUNCH", "meal_session_id": a.lunch.id}).status_code == 422
+    assert client.post(MEALS, json={**base, "meal_session": "SUPPER"}).status_code == 422     # not one of the four
+    assert client.post(MEALS, json={**base, "meal_session": "lunch"}).status_code == 422      # exact values only
+
+
+def test_mock_headcount_accepts_a_fixed_session_and_never_writes(client, db, kitchen):
+    a = kitchen.a
+    act_as(client, a.manager)
+    sessions_before = db.query(MealSession).count()
+    lunch_by_id = ok(client.get(f"{MEALS}/mock-headcount", params={"meal_date": today(), "meal_session_id": a.lunch.id}))
+    lunch = ok(client.get(f"{MEALS}/mock-headcount", params={"meal_date": today(), "meal_session": "LUNCH"}))
+    assert lunch["meal_session"] == "LUNCH" and lunch["meal_session_id"] == a.lunch.id
+    assert lunch["expected_total"] == lunch_by_id["expected_total"]                # same values either way
+    breakfast = ok(client.get(f"{MEALS}/mock-headcount", params={"meal_date": today(), "meal_session": "BREAKFAST"}))
+    assert breakfast["meal_session_id"] is None and breakfast["meal_session_name"] == "Breakfast"
+    assert db.query(MealSession).count() == sessions_before                       # read only
+    assert client.get(f"{MEALS}/mock-headcount", params={"meal_date": today()}).status_code == 422

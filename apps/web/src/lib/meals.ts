@@ -14,7 +14,6 @@
  */
 
 import type { Page } from "@/lib/payments";
-import type { PlanningPanel } from "@/lib/planning";
 
 export type MealStatus = "OPEN" | "CLOSED" | "CANCELLED";
 export const MEAL_STATUSES: MealStatus[] = ["OPEN", "CLOSED", "CANCELLED"];
@@ -135,7 +134,6 @@ export type MealRecord = {
   usage: UsageRow[];
   usage_changes_since_closing: { item_id: number; item_name: string | null; unit_symbol: string | null; net_at_closing: string; net_now: string }[];
   /** Stage 6: the plan of this exact date and session and plan vs actual (ADMIN and KITCHEN_MANAGER only; null otherwise). */
-  planning: PlanningPanel | null;
 };
 
 export type MealSummary = {
@@ -150,6 +148,13 @@ export type MealSummary = {
   closed_by_name: string | null;
   closed_at: string | null;
   reopen_count: number;
+  meal_session_id: number;
+  expected_students: number;
+  expected_staff: number;
+  expected_guests: number;
+  actual_students: number | null;
+  actual_staff: number | null;
+  actual_guests: number | null;
 };
 
 export type MealListResponse = Page<MealSummary> & { status_counts: Record<MealStatus, number> };
@@ -210,4 +215,50 @@ export function sessionLabel(ref: { meal_date: string; meal_session_name: string
   const day = new Date(`${ref.meal_date}T00:00:00`);
   const date = day.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
   return `${ref.meal_session_name ?? "Meal"} · ${date}`;
+}
+
+/** GET /api/meal-records/mock-headcount: deterministic demonstration values,
+ * never real ERP data. The label must be shown wherever they are used. */
+export type MockHeadcount = {
+  source: "MOCK"; label: string; meal_date: string; meal_session_id: number | null; meal_session_name: string;
+  meal_session?: MealSessionKey | null;
+  expected_students: number; expected_staff: number; expected_guests: number; expected_total: number;
+};
+
+/** The four fixed sessions on the headcount form, defined here rather than
+ * loaded. The backend maps each value to the campus's own meal session
+ * (Snacks also matches "Snack" and "Evening Snack") and sets one up if the
+ * campus has none yet. */
+export const MEAL_SESSION_CHOICES = [
+  { value: "BREAKFAST", label: "Breakfast" },
+  { value: "LUNCH", label: "Lunch" },
+  { value: "SNACKS", label: "Snacks" },
+  { value: "DINNER", label: "Dinner" },
+] as const;
+export type MealSessionKey = (typeof MEAL_SESSION_CHOICES)[number]["value"];
+
+export function isMealSessionKey(value: string): value is MealSessionKey {
+  return MEAL_SESSION_CHOICES.some((c) => c.value === value);
+}
+export const MOCK_LABEL = "Mock ERP data — demonstration only";
+export const MOCK_REMARK = "Expected counts started from mock ERP demonstration data.";
+
+/** Which of the entered counts still equal the mock values (unreviewed). */
+export function mockFieldsUnchanged(mock: MockHeadcount | null, entered: [string, string, string]): boolean[] {
+  if (!mock) return [false, false, false];
+  const values = [mock.expected_students, mock.expected_staff, mock.expected_guests];
+  return entered.map((v, i) => v.trim() !== "" && Number(v) === values[i]);
+}
+
+/** The remarks to save: the mock marker is added once when any saved count
+ * still comes from the mock values, so the record never passes as real ERP data. */
+export function remarksWithMockNote(remarks: string, usesMock: boolean): string | null {
+  const text = remarks.trim();
+  if (!usesMock || text.includes(MOCK_REMARK)) return text || null;
+  return (text ? `${text} · ${MOCK_REMARK}` : MOCK_REMARK).slice(0, 500);
+}
+
+/** Sum of a count column for a page of records (null when any is missing). */
+export function sumCounts(rows: (number | null)[]): number | null {
+  return rows.some((v) => v === null) ? null : rows.reduce<number>((t, v) => t + (v ?? 0), 0);
 }

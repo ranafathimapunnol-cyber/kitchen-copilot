@@ -4,16 +4,15 @@ import { useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
-  ChefHat,
-  ChevronDown,
   ChevronsLeft,
   ChevronsRight,
   X,
 } from "lucide-react";
 
-import { canAccessPath } from "@/lib/auth/permissions";
 import { useCampusMedia } from "@/lib/campusMedia";
-import { NAV_GROUPS, isActivePath, type NavGroup } from "@/lib/navigation";
+import { canAccessPath } from "@/lib/auth/permissions";
+import { isActivePath, sectionHref, visibleNavGroups as menuFor, type NavGroup } from "@/lib/navigation";
+import BrandMark from "@/components/brand/BrandMark";
 import { cn } from "@/components/ui/cn";
 
 type SidebarProps = {
@@ -23,24 +22,13 @@ type SidebarProps = {
   collapsed: boolean;
   onToggleCollapsed: () => void;
   onClose: () => void;
+  /** Counts shown beside nav entries, by href (e.g. new tasks). */
+  badges?: Record<string, number>;
 };
 
-export function visibleNavGroups(
-  role: string,
-  permissions: string[],
-): NavGroup[] {
-  return NAV_GROUPS.map((group) => ({
-    ...group,
-    items: group.items.flatMap((item) => {
-      if (canAccessPath(role, item.href, permissions)) return [item];
-
-      const alternate = item.alternate;
-
-      return alternate && canAccessPath(role, alternate.href, permissions)
-        ? [{ ...item, ...alternate }]
-        : [];
-    }),
-  })).filter((group) => group.items.length > 0);
+/** The menu this role may see (canAccessPath decides; `roles` narrows the menu). */
+export function visibleNavGroups(role: string, permissions: string[]): NavGroup[] {
+  return menuFor(role, permissions, canAccessPath);
 }
 
 export default function Sidebar({
@@ -50,24 +38,12 @@ export default function Sidebar({
   collapsed,
   onToggleCollapsed,
   onClose,
+  badges = {},
 }: SidebarProps) {
   const pathname = usePathname();
   const groups = visibleNavGroups(role, permissions);
   const { logo: campusLogo } = useCampusMedia();
   const [logoFailed, setLogoFailed] = useState(false);
-
-  const [folded, setFolded] = useState<Set<string>>(new Set());
-
-  const toggleGroup = (label: string) => {
-    setFolded((previous) => {
-      const next = new Set(previous);
-
-      if (next.has(label)) next.delete(label);
-      else next.add(label);
-
-      return next;
-    });
-  };
 
   return (
     <aside
@@ -105,9 +81,7 @@ export default function Sidebar({
                 onError={() => setLogoFailed(true)} />
             </span>
           ) : (
-            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-900 text-brand-200">
-              <ChefHat size={21} strokeWidth={2} aria-hidden />
-            </span>
+            <BrandMark />
           )}
 
           <span
@@ -137,123 +111,44 @@ export default function Sidebar({
 
       <div className="mx-4 h-px bg-slate-200" />
 
-      {/* Navigation */}
-      <nav className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-3 pt-5 pb-4">
-        {groups.map((group) => {
-          const holdsActive = group.items.some((item) =>
-            isActivePath(pathname, item.href),
-          );
-
-          const open = holdsActive || !folded.has(group.label);
-
-          const listId = `nav-${group.label
-            .replace(/\W+/g, "-")
-            .toLowerCase()}`;
-
-          return (
-            <section key={group.label} className="mb-6 last:mb-0">
-              <button
-                type="button"
-                onClick={() => !holdsActive && toggleGroup(group.label)}
-                aria-expanded={open}
-                aria-controls={listId}
-                className={cn(
-                  "mb-2 flex w-full items-center justify-between px-3",
-                  "text-[10px] font-bold tracking-[0.16em] text-slate-400 uppercase",
-                  "transition-colors hover:text-slate-700",
-                  collapsed && "lg:hidden",
-                  holdsActive && "cursor-default",
-                )}
-              >
-                <span>{group.label}</span>
-
-                {!holdsActive && (
-                  <ChevronDown
-                    size={13}
-                    aria-hidden
-                    className={cn(
-                      "transition-transform",
-                      !open && "-rotate-90",
-                    )}
-                  />
-                )}
-              </button>
-
-              {collapsed && (
-                <div
-                  aria-hidden
-                  className="mx-auto mb-3 hidden h-px w-8 bg-slate-200 lg:block"
-                />
-              )}
-
-              <ul
-                id={listId}
-                className={cn(
-                  "space-y-1",
-                  !open && "hidden",
-                  collapsed && "lg:block",
-                )}
-              >
-                {group.items.map((item) => {
-                  const Icon = item.icon;
-                  const active = isActivePath(pathname, item.href);
-
-                  return (
-                    <li key={item.href}>
-                      <Link
-                        href={item.href}
-                        onClick={onClose}
-                        aria-current={active ? "page" : undefined}
-                        title={collapsed ? item.label : undefined}
-                        className={cn(
-                          "group relative flex h-10 items-center gap-3",
-                          "rounded-lg px-3 text-[13px]",
-                          "transition-colors duration-150",
-                          collapsed &&
-                            "lg:mx-auto lg:h-10 lg:w-10 lg:justify-center lg:px-0",
-                          active
-                            ? "bg-brand-100 font-semibold text-slate-950"
-                            : "font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-950",
-                        )}
-                      >
-                        {active && (
-                          <span
-                            aria-hidden
-                            className={cn(
-                              "absolute top-2 bottom-2 left-0 w-[3px] rounded-r-full bg-brand-600",
-                              collapsed && "lg:hidden",
-                            )}
-                          />
-                        )}
-
-                        <Icon
-                          size={18}
-                          strokeWidth={active ? 2.2 : 1.8}
-                          aria-hidden
-                          className={cn(
-                            "shrink-0",
-                            active
-                              ? "text-slate-900"
-                              : "text-slate-400 group-hover:text-slate-700",
-                          )}
-                        />
-
-                        <span
-                          className={cn(
-                            "min-w-0 truncate",
-                            collapsed && "lg:sr-only",
-                          )}
-                        >
-                          {item.label}
-                        </span>
-                      </Link>
-                    </li>
-                  );
-                })}
-              </ul>
-            </section>
-          );
-        })}
+      {/* Navigation: the ten sections only (4 Dec 2026). A section opens its
+          first page this viewer may use; the section's other pages are tabs
+          at the top of the page (SectionNav in DashboardShell). */}
+      <nav className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-3 pt-4 pb-4" aria-label="Sections">
+        <ul className="space-y-0.5">
+          {groups.map((group) => {
+            const active = group.items.some((item) => isActivePath(pathname, item.href));
+            const Icon = group.icon;
+            const badge = group.items.reduce((n, item) => n + (badges[item.href] ?? 0), 0);
+            return (
+              <li key={group.label} data-nav-section={group.label}>
+                <Link
+                  href={sectionHref(group)}
+                  onClick={onClose}
+                  aria-current={active ? "page" : undefined}
+                  title={collapsed ? group.label : undefined}
+                  className={cn("group relative flex h-10 min-w-0 items-center gap-3 rounded-lg px-3 text-[13px] transition-colors",
+                    active ? "bg-brand-100/70 font-semibold text-slate-950" : "font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-950",
+                    collapsed && "lg:justify-center lg:px-0")}
+                >
+                  {active && (
+                    <span aria-hidden className={cn("absolute top-2 bottom-2 left-0 w-[3px] rounded-r-full bg-brand-600", collapsed && "lg:hidden")} />
+                  )}
+                  <Icon size={18} strokeWidth={active ? 2.2 : 1.8} aria-hidden
+                    className={cn("shrink-0", active ? "text-slate-900" : "text-slate-400 group-hover:text-slate-700")} />
+                  <span className={cn("min-w-0 truncate", collapsed && "lg:sr-only")}>{group.label}</span>
+                  {badge > 0 && (
+                    <span data-nav-badge aria-label={`${badge} new`}
+                      className={cn("ml-auto flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-brand-600 px-1 text-[10px] leading-none font-semibold text-white",
+                        collapsed && "lg:absolute lg:top-0.5 lg:right-0.5 lg:ml-0")}>
+                      {badge > 99 ? "99+" : badge}
+                    </span>
+                  )}
+                </Link>
+              </li>
+            );
+          })}
+        </ul>
       </nav>
 
       {/* Desktop collapse control */}

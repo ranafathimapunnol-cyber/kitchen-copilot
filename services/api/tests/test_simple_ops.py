@@ -193,7 +193,7 @@ def test_dated_menus(client, db, world):
     assert edited["meal_type"] == "DINNER"
     ok(client.delete(f"{S}/menus/{made['id']}"))
     assert ok(client.get(f"{S}/menus"))["total"] == 1
-    assert client.post(f"{S}/menus", json={"meal_type": "SNACK", "menu_date": today.isoformat(), "items": ["Tea"]}).status_code == 422
+    assert client.post(f"{S}/menus", json={"meal_type": "BRUNCH", "menu_date": today.isoformat(), "items": ["Tea"]}).status_code == 422
     act_as(client, world.b.manager)
     assert ok(client.get(f"{S}/menus"))["total"] == 0                    # campus isolation
 
@@ -275,3 +275,58 @@ def test_screens_answer_503_before_the_migration(client, world, monkeypatch):
     response = client.get(f"{S}/items")
     assert response.status_code == 503 and "c3e8a5f1b7d9" in response.json()["detail"]
     assert client.get(f"{I}/cost").status_code == 503
+
+
+# ---------------- 1 Dec 2026: categories, optional invoice, KM analysis ----------------
+
+def test_manage_categories(client, db, world):
+    a = world.a
+    act_as(client, a.manager)
+    listed = ok(client.get(f"{S}/categories"))["items"]
+    assert any(c["id"] == a.category.id and c["item_count"] >= 1 for c in listed)
+    made = ok(client.post(f"{S}/categories", json={"name": "Bakery", "description": "Bread and buns"}), 201)
+    assert (made["name"], made["is_active"], made["item_count"]) == ("Bakery", True, 0)
+    assert client.post(f"{S}/categories", json={"name": "  bakery "}).status_code == 409          # no duplicates
+    assert client.post(f"{S}/categories", json={"name": "B"}).status_code == 422
+    renamed = ok(client.put(f"{S}/categories/{made['id']}", json={"name": "Bakery Goods", "is_active": True}))
+    assert renamed["name"] == "Bakery Goods"
+    assert client.put(f"{S}/categories/{made['id']}", json={"name": a.category.name}).status_code == 409
+    # A category used by items can be deactivated (never deleted); its items keep it.
+    used = ok(client.put(f"{S}/categories/{a.category.id}", json={"name": a.category.name, "is_active": False}))
+    assert used["is_active"] is False and used["item_count"] >= 1
+    assert client.post(f"{S}/items", json={"name": "New Thing", "category_id": a.category.id, "unit": "kg"}).status_code == 422
+    item = next(i for i in ok(client.get(f"{S}/items"))["items"] if i["id"] == a.item.id)
+    ok(client.put(f"{S}/items/{a.item.id}", json={"name": item["name"], "category_id": a.category.id, "unit": "kg",
+                                                  "minimum_stock": "2"}))                      # unchanged category is fine
+    ok(client.put(f"{S}/categories/{a.category.id}", json={"name": a.category.name, "is_active": True}))
+    assert client.delete(f"{S}/categories/{made['id']}").status_code == 405       # no delete endpoint
+    act_as(client, world.b.manager)
+    assert client.put(f"{S}/categories/{made['id']}", json={"name": "Hijack"}).status_code == 404
+    assert all(c["id"] != made["id"] for c in ok(client.get(f"{S}/categories"))["items"])
+
+
+def test_purchase_invoice_number_is_optional(client, db, world):
+    a = world.a
+    act_as(client, a.manager)
+    line = [{"item_id": a.item.id, "quantity": "1", "unit_rate": "10"}]
+    body = {"supplier_id": a.supplier.id, "purchase_date": campus_today().isoformat(), "lines": line}
+    first = ok(client.post(f"{S}/purchases", json=body), 201)
+    second = ok(client.post(f"{S}/purchases", json={**body, "invoice_number": "   "}), 201)
+    assert first["invoice_number"] is None and second["invoice_number"] is None
+    assert first["reference"] == f"NO-INVOICE-{first['id']}" and second["reference"] != first["reference"]
+    assert client.post(f"{S}/purchases", json={**body, "invoice_number": "no-invoice-99"}).status_code == 422
+    assert ok(client.post(f"{S}/purchases", json={**body, "invoice_number": "INV-9"}), 201)["invoice_number"] == "INV-9"
+    assert client.post(f"{S}/purchases", json={**body, "invoice_number": "inv-9"}).status_code == 409
+    assert client.post(f"{S}/purchases", json={k: v for k, v in body.items() if k != "supplier_id"}).status_code == 422
+    assert stock(client, a.item.name) == Decimal("3")
+    listed = ok(client.get(f"{S}/purchases"))["items"]
+    assert sum(1 for p in listed if p["invoice_number"] is None) == 2
+
+
+def test_kitchen_manager_and_admin_open_cost_and_price_analysis(client, db, world):
+    for role in ("admin", "manager"):
+        act_as(client, getattr(world.a, role))
+        for path in (f"{I}/cost", f"{I}/prices", f"{I}/cost.xlsx", f"{I}/prices.xlsx"):
+            assert client.get(path).status_code == 200, (role, path)
+    act_as(client, world.a.staff)
+    assert client.get(f"{I}/cost").status_code == 403

@@ -139,80 +139,9 @@ def test_the_database_refuses_changes_to_final_standards_and_basis_rows(client, 
                              "meal_plan_lines_final"}
 
 
-def test_the_database_keeps_approved_plans_and_their_lines_frozen(client, db, planning_pg):
-    k = planning_pg
-    approved_standard(client, k)
-    approved_standard(client, k, "chicken", "200")
-    plan = ok(client.post(f"{PLANS}/{ok(client.post(PLANS, json=plan_body(k)), 201)['id']}/approve"))
-    draft = ok(client.post(PLANS, json=plan_body(k, day=today(1))), 201)
-    line = plan["lines"][0]["id"]
-    for sql, params, message in (
-        ("UPDATE meal_plans SET expected_headcount = 1 WHERE id = :id", {"id": plan["id"]}, "approved plan"),
-        ("UPDATE meal_plans SET status = 'CANCELLED', cancelled_at = now(), cancelled_by = :u, cancellation_reason = 'x', "
-         "expected_headcount = 2 WHERE id = :id", {"id": plan["id"], "u": k["admin"].id}, "approved plan"),
-        ("UPDATE meal_plans SET status = 'DRAFT', approved_at = NULL, approved_by = NULL WHERE id = :id",
-         {"id": plan["id"]}, "approved plan"),
-        ("DELETE FROM meal_plans WHERE id = :id", {"id": plan["id"]}, "never deleted"),
-        ("UPDATE meal_plan_lines SET required_base_quantity = 1 WHERE id = :id", {"id": line}, "draft"),
-        ("DELETE FROM meal_plan_lines WHERE id = :id", {"id": line}, "draft"),
-        ("INSERT INTO meal_plan_lines (campus_id, plan_id, item_id) VALUES (:c, :id, :item)",
-         {"c": k["campus_id"], "id": plan["id"], "item": k["chicken"]}, "draft"),
-        ("UPDATE meal_plans SET status = 'APPROVED', approved_at = now(), approved_by = :u WHERE id = :id",
-         {"id": draft["id"], "u": k["admin"].id}, "snapshot"),
-    ):
-        was_refused, error = refused(db, sql, **params)
-        assert was_refused and message in error, (sql, error)
-    # Cancelling (cancellation fields only) is the one change allowed.
-    db.execute(text("UPDATE meal_plans SET status = 'CANCELLED', cancelled_at = now(), cancelled_by = :u, "
-                    "cancellation_reason = 'Direct' WHERE id = :id"), {"id": plan["id"], "u": k["admin"].id})
-    db.commit()
-    was_refused, error = refused(db, "UPDATE meal_plans SET notes = 'x' WHERE id = :id", id=plan["id"])
-    assert was_refused and "cancelled plan" in error
-
-
-def test_check_constraints_and_the_one_live_plan_index(client, db, planning_pg):
-    k = planning_pg
-    approved_standard(client, k)
-    plan = ok(client.post(PLANS, json=plan_body(k)), 201)
-    cases = (
-        ("UPDATE items SET item_kind = 'SNACK' WHERE id = :rice", "ck_item_kind"),
-        ("INSERT INTO portion_standards (campus_id, menu_id, item_id, quantity_per_person, unit_id, effective_from, "
-         "status, source, created_by, created_at) VALUES (:c, :menu, :rice, 1, :kg, current_date, 'APPROVED', 'MANUAL', "
-         ":u, now())", "ck_portion_standard_approved"),
-        ("INSERT INTO portion_standards (campus_id, menu_id, item_id, quantity_per_person, unit_id, effective_from, "
-         "status, source, created_by, created_at) VALUES (:c, :menu, :rice, 1, :kg, current_date, 'DRAFT', 'COPIED', "
-         ":u, now())", "ck_portion_standard_copied"),
-        ("INSERT INTO portion_standards (campus_id, menu_id, item_id, quantity_per_person, unit_id, effective_from, "
-         "status, source, created_by, created_at) VALUES (:c, :menu, :rice, 0, :kg, current_date, 'DRAFT', 'MANUAL', "
-         ":u, now())", "ck_portion_standard_quantity"),
-        ("INSERT INTO meal_plan_lines (campus_id, plan_id, item_id, override_quantity_per_person, override_unit_id) "
-         "VALUES (:c, :plan, :chicken, 1, :kg)", "ck_meal_plan_line_override"),
-        ("INSERT INTO meal_plan_lines (campus_id, plan_id, item_id, required_base_quantity) "
-         "VALUES (:c, :plan, :chicken, 1)", "ck_meal_plan_line_snapshot"),
-        ("INSERT INTO meal_plans (campus_id, plan_seq, plan_number, plan_date, meal_session_id, menu_id, "
-         "expected_headcount, status, created_by, created_at) VALUES (:c, 99, 'MP-00099', current_date, :lunch, :menu, "
-         "10, 'DRAFT', :u, now())", "uq_meal_plan_session_date"),
-        ("UPDATE meal_plans SET expected_headcount = 0 WHERE id = :plan", "ck_meal_plan_headcount"),
-    )
-    params = dict(c=k["campus_id"], menu=k["biryani"], rice=k["rice"], chicken=k["chicken"], kg=k["kg"],
-                  u=k["admin"].id, plan=plan["id"], lunch=k["lunch"])
-    for sql, constraint in cases:
-        was_refused, error = refused(db, sql, **params)
-        assert was_refused and constraint in error, (constraint, error)
-
-
 # ============================================================
 # RACES
 # ============================================================
-
-def test_two_plans_for_one_slot_at_once_keep_one(client, db, planning_pg, parallel_clients):
-    approved_standard(client, planning_pg)
-    outcomes = race_all(parallel_clients, [lambda c: c.post(PLANS, json=plan_body(planning_pg))] * 4)
-
-    assert sorted(outcomes) == [201, 409, 409, 409], outcomes
-    db.expire_all()
-    assert db.query(MealPlan).filter(MealPlan.status != "CANCELLED").count() == 1
-
 
 def test_approving_one_standard_four_times_at_once_approves_it_once(client, db, planning_pg, parallel_clients):
     draft = ok(client.post(STANDARDS, json=standard_body(planning_pg)), 201)
@@ -237,23 +166,6 @@ def test_approving_four_versions_at_once_gives_distinct_version_numbers(client, 
     assert versions == [1, 2, 3, 4]
 
 
-def test_approve_racing_cancel_leaves_one_consistent_plan(client, db, planning_pg, parallel_clients):
-    approved_standard(client, planning_pg)
-    for round_number in range(4):
-        plan = ok(client.post(PLANS, json=plan_body(planning_pg, day=today(round_number + 1))), 201)
-        outcomes = race_all(parallel_clients, [
-            lambda c: c.post(f"{PLANS}/{plan['id']}/approve"),
-            lambda c: c.post(f"{PLANS}/{plan['id']}/cancel", json={"reason": "Changed menu"}),
-        ])
-        db.expire_all()
-        final = db.get(MealPlan, plan["id"])
-        snapshots = db.query(MealPlanLine).filter(MealPlanLine.plan_id == plan["id"],
-                                                  MealPlanLine.required_base_quantity.isnot(None)).count()
-        assert outcomes[1] == 200, (round_number, outcomes)  # a draft or an approved plan can be cancelled
-        assert final.status == "CANCELLED", round_number
-        assert (outcomes[0], snapshots) in {(200, 1), (409, 0)}, (round_number, outcomes, snapshots)
-
-
 def test_copying_a_menu_twice_at_once_creates_each_draft_once(client, db, planning_pg, parallel_clients):
     k = planning_pg
     db.add_all([MenuMainItem(campus_id=k["campus_id"], menu_id=k["biryani"], item_id=k["rice"],
@@ -274,21 +186,6 @@ def test_copying_a_menu_twice_at_once_creates_each_draft_once(client, db, planni
 # ============================================================
 # S6-5 AND 6-8 ON POSTGRESQL
 # ============================================================
-
-def test_no_stock_purchasing_or_supplier_row_is_written_by_planning(client, db, planning_pg):
-    k = planning_pg
-    before = table_fingerprints(db)
-    approved_standard(client, k)
-    approved_standard(client, k, "chicken", "200")
-    plan = ok(client.post(PLANS, json=plan_body(k, items=("rice", "chicken"))), 201)
-    ok(client.put(f"{PLANS}/{plan['id']}", json={"expected_headcount": 500, "lines": [{"item_id": k["rice"]}]}))
-    ok(client.post(f"{PLANS}/{plan['id']}/approve"))
-    ok(client.get(f"{PLANS}/{plan['id']}/comparison"))
-    ok(client.post(f"{PLANS}/{plan['id']}/cancel", json={"reason": "Replaced"}))
-    ok(client.post(PLANS, json=plan_body(k)), 201)
-    db.expire_all()
-    assert table_fingerprints(db) == before
-
 
 def test_staff_inventory_update_grant_never_classifies_an_item(client, db, planning_pg):
     k = planning_pg

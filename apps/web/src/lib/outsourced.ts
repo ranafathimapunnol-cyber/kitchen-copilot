@@ -202,10 +202,30 @@ export type OutsourcedOptions = {
   latest_meal_date: string;
   meal_sessions: { id: number; name: string; is_active: boolean }[];
   suppliers: { id: number; name: string; is_active: boolean }[];
-  items: { id: number; name: string; is_active: boolean; standard_unit_id: number; standard_unit_symbol: string | null }[];
+  items: OutsourcedItem[];
   units: { id: number; name: string; symbol: string }[];
   can_manage_orders: boolean;
   costs_visible: boolean;
+  /** Active categories, for adding an outsourced item. */
+  categories?: { id: number; name: string }[];
+  /** Admin / Kitchen Manager with outsourced_food.create. */
+  can_manage_items?: boolean;
+};
+
+/** An OUTSOURCED item: a name to order by, never stock on hand. The default
+ * supplier and price pre-fill order lines; the price is hidden from people
+ * who may not see costs. */
+export type OutsourcedItem = {
+  id: number;
+  name: string;
+  is_active: boolean;
+  standard_unit_id: number;
+  standard_unit_symbol: string | null;
+  category_id?: number | null;
+  category_name?: string | null;
+  description?: string | null;
+  default_supplier_id?: number | null;
+  default_unit_price?: string | null;
 };
 
 export type BillCandidate = {

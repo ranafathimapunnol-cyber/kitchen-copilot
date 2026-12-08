@@ -6,6 +6,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.sql import func
 from sqlalchemy import DateTime
 from datetime import datetime
+from decimal import Decimal
 
 from app.db.base import Base
 
@@ -78,6 +79,7 @@ class Item(CampusScoped, Base):
             "item_kind IS NULL OR item_kind IN ('RAW', 'PREPARED', 'OUTSOURCED')",
             name="ck_item_kind",
         ),
+        CheckConstraint("default_unit_price IS NULL OR default_unit_price >= 0", name="ck_item_default_price"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -94,6 +96,9 @@ class Item(CampusScoped, Base):
     description: Mapped[str | None] = mapped_column(String(500))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     item_kind: Mapped[str | None] = mapped_column(String(20))
+    # M9: defaults for outsourced food order lines (optional).
+    default_supplier_id: Mapped[int | None] = mapped_column(ForeignKey("suppliers.id"), nullable=True)
+    default_unit_price: Mapped[Decimal | None] = mapped_column(Numeric(18, 4), nullable=True)
     # Migration c3e8a5f1b7d9 (simplified inventory). Deferred and marked
     # server-generated so the rest of the application keeps working on a
     # database without them; only the inventory screens read them.

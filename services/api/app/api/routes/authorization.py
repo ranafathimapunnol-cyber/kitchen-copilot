@@ -6,9 +6,9 @@ from sqlalchemy.orm import Session
 
 from app.api.dependencies import (
     STAFF_ASSIGNABLE_PERMISSIONS,
-    STAFF_EXCLUDED_PERMISSIONS,
     get_current_user,
     require_roles,
+    staff_code_effective,
 )
 from app.db.session import get_db
 from app.models.authorization import (
@@ -129,10 +129,8 @@ def get_active_staff_permissions(
                 row.permission_code in STAFF_ASSIGNABLE_PERMISSIONS
             ),
             # False for an assignment kept as history that STAFF can never
-            # use (purchase orders are ADMIN and KITCHEN_MANAGER only).
-            "effective": (
-                row.permission_code not in STAFF_EXCLUDED_PERMISSIONS
-            ),
+            # use: only assignable codes count (4 Dec 2026).
+            "effective": staff_code_effective(row.permission_code),
         }
         for row in rows
     ]
@@ -388,8 +386,8 @@ def update_staff_permissions(
             newly_assigned.append(permission_id)
 
     # Deactivate assignable permissions that are no longer selected.
-    # Older assignments that are no longer assignable are kept unchanged
-    # until a separately approved cleanup.
+    # Older assignments that are not assignable are kept as history; they
+    # grant nothing (staff_code_effective) and are revoked one by one.
     for assignment in assignments:
         if (
             not assignment.is_active

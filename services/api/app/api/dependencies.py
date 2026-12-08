@@ -68,9 +68,6 @@ KITCHEN_MANAGER_PERMISSIONS = {
     "portion_standard.create",
     "portion_standard.read",
     "portion_standard.update",
-    "meal_plan.create",
-    "meal_plan.read",
-    "meal_plan.update",
 
     "outsourced_food.create",
     "outsourced_food.read",
@@ -96,6 +93,17 @@ KITCHEN_MANAGER_PERMISSIONS = {
     "report.read",
     "task.read",
     "copilot.read",
+    # Alerts, alert rules and notifications (migration f6b2d8e4a1c9, M6):
+    # unchanged access, now as explicit codes.
+    "alert.read",
+    "alert.acknowledge",
+    "alert.resolve",
+    "alert_rule.read",
+    "alert_rule.create",
+    "alert_rule.update",
+    "alert_rule.delete",
+    "notification.read",
+    "notification.update",
 }
 
 
@@ -132,6 +140,17 @@ STAFF_EXCLUDED_PERMISSIONS = frozenset({
     "purchase_order.create",
     "purchase_order.read",
     "purchase_order.update",
+    # Alert-rule administration chooses campus users as email recipients:
+    # ADMIN and KITCHEN_MANAGER only (owner decision 1 Dec 2026). A STAFF
+    # user may be given alert_rule.read, never these, whatever rows exist.
+    "alert_rule.create",
+    "alert_rule.update",
+    "alert_rule.delete",
+    # Menus are written by ADMIN and KITCHEN_MANAGER only (owner request
+    # 3 Dec 2026): STAFF keep menu.read; older menu.create/menu.update rows
+    # stay as history but grant nothing, on every menu API (dated and named).
+    "menu.create",
+    "menu.update",
 })
 
 STAFF_ASSIGNABLE_PERMISSIONS = frozenset({
@@ -183,7 +202,22 @@ STAFF_ASSIGNABLE_PERMISSIONS = frozenset({
     "task.read",
     "task.update",
     "copilot.read",
+    # M6 (1 Dec 2026): each assignable individually; never granted by default.
+    "alert.read",
+    "alert.acknowledge",
+    "alert.resolve",
+    "alert_rule.read",
+    "notification.read",
+    "notification.update",
 })
+
+
+def staff_code_effective(permission_code: str) -> bool:
+    """Whether a STAFF grant of this code gives access (owner decision 4 Dec
+    2026). Only STAFF_ASSIGNABLE_PERMISSIONS ever count, and never an
+    excluded code: older or out-of-policy rows stay in the database as
+    history but grant nothing. Every STAFF check uses this."""
+    return permission_code in STAFF_ASSIGNABLE_PERMISSIONS and permission_code not in STAFF_EXCLUDED_PERMISSIONS
 
 
 # ============================================================
@@ -346,10 +380,14 @@ def require_permission(permission_code: str):
 
         if current_user.role == UserRole.STAFF:
 
-            if permission_code in STAFF_EXCLUDED_PERMISSIONS:
+            if not staff_code_effective(permission_code):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Purchase orders are handled by Admins and Kitchen Managers only.",
+                    detail=("Purchase orders are handled by Admins and Kitchen Managers only."
+                            if permission_code.startswith("purchase_order.")
+                            else "This permission cannot be given to Staff."
+                            if permission_code not in STAFF_EXCLUDED_PERMISSIONS
+                            else "This action is for Admins and Kitchen Managers only."),
                 )
 
             assignment = (
@@ -409,7 +447,7 @@ def user_has_permission(db: Session, user: User, permission_code: str) -> bool:
     if user.role == UserRole.KITCHEN_MANAGER:
         return permission_code in KITCHEN_MANAGER_PERMISSIONS
     if user.role == UserRole.STAFF:
-        if permission_code in STAFF_EXCLUDED_PERMISSIONS:
+        if not staff_code_effective(permission_code):
             return False
         return (
             db.query(StaffAccessAssignment.id)

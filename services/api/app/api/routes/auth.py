@@ -172,7 +172,9 @@ def login(
 
     if platform_account:
         db.commit()
-        raise HTTPException(status_code=403, detail="Platform accounts sign in on the platform sign-in page.")
+        raise HTTPException(status_code=403, detail=(
+            "Organisation Admin accounts sign in on the organisation sign-in page." if user.organization_id
+            else "Platform accounts sign in on the platform sign-in page."))
 
     if campus_closed:
         db.commit()

@@ -236,6 +236,21 @@ def get_waste_record(
     return record
 
 
+def refuse_if_posted_to_stock(db: Session, record: WasteRecord) -> None:
+    """Waste recorded on the Inventory > Waste page also took the stock out
+    through the ledger (reference WASTE_ITEM). Changing or deleting it here
+    would leave the ledger disagreeing, and ledger rows are never altered."""
+    from app.models.purchases import StockMovement
+
+    item_ids = [i for (i,) in db.query(WasteItem.id).filter(WasteItem.waste_record_id == record.id)]
+    posted = db.query(StockMovement.id).filter(
+        StockMovement.campus_id == record.campus_id, StockMovement.reference_type == "WASTE_ITEM",
+        StockMovement.reference_id.in_(item_ids or [0])).first()
+    if posted:
+        raise HTTPException(status_code=409, detail="This waste was taken out of stock, so it cannot be changed or "
+                                                    "deleted; the stock ledger keeps it.")
+
+
 # ============================================================
 # SERIALIZE RECORD
 # ============================================================
@@ -473,6 +488,7 @@ def update_waste_record(
         db,
         user,
     )
+    refuse_if_posted_to_stock(db, record)
 
     changes = payload.model_dump(exclude_unset=True)
 
@@ -562,6 +578,7 @@ def delete_waste_record(
         db,
         user,
     )
+    refuse_if_posted_to_stock(db, record)
 
     try:
         item_count = (

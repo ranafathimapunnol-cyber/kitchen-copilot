@@ -19,6 +19,7 @@ from app.models import (
     MealSession,
     Menu,
     MenuMainItem,
+    Organization,
     Supplier,
     Unit,
     UnitConversion,
@@ -64,19 +65,26 @@ def quantity(value):
 # EXISTING ADMINISTRATOR SETUP
 # ---------------------------------------------------------
 
+# The existing Zaitoon campus (organisation ZAITOON, restructured 7 Dec 2026).
+# These commands only add an administrator to it; they never create a campus.
+ZAITOON_CAMPUS_CODE = "K001"
+
+
+def zaitoon_campus(db):
+    campus = db.query(Campus).filter(Campus.code == ZAITOON_CAMPUS_CODE).first()
+    if campus is None or not campus.is_active:
+        raise ValueError(
+            f"The Zaitoon campus ({ZAITOON_CAMPUS_CODE}) was not found or is inactive. "
+            "No campus was created."
+        )
+    return campus
+
+
 def setup_administrator():
     db = SessionLocal()
 
     try:
-        campus, _ = get_or_create(
-            db,
-            Campus,
-            {"code": "ZAITOON-PAYYANUR"},
-            {
-                "name": "Zaitoon International Girls Campus, Payyanur",
-                "is_active": True,
-            },
-        )
+        campus = zaitoon_campus(db)
 
         email = input("Administrator email: ").strip().lower()
         full_name = input("Administrator full name: ").strip()
@@ -109,7 +117,7 @@ def setup_administrator():
         db.add(admin)
         db.commit()
 
-        print("Campus and administrator created successfully.")
+        print(f"Administrator created for {campus.name}.")
 
     except Exception:
         db.rollback()
@@ -140,15 +148,7 @@ def invite_administrator():
     db = SessionLocal()
 
     try:
-        campus, _ = get_or_create(
-            db,
-            Campus,
-            {"code": "ZAITOON-PAYYANUR"},
-            {
-                "name": "Zaitoon International Girls Campus, Payyanur",
-                "is_active": True,
-            },
-        )
+        campus = zaitoon_campus(db)
 
         email = input("Administrator email: ").strip().lower()
         full_name = input("Administrator full name: ").strip()
@@ -326,13 +326,16 @@ MENUS = [
     ("Tuesday Dinner", "Dinner"),
 ]
 
+# Both demo campuses belong to this organisation (restructured 7 Dec 2026).
+DEMO_ORGANIZATION = {"code": "KC-DEMO", "name": "KC-Demo Campus"}
+
 DEMO_CAMPUSES = [
     {
-        "name": "Kitchen Copilot Demo Campus North",
+        "name": "KC-Demo North",
         "code": "KC-DEMO-NORTH",
     },
     {
-        "name": "Kitchen Copilot Demo Campus South",
+        "name": "KC-Demo South",
         "code": "KC-DEMO-SOUTH",
     },
 ]
@@ -988,6 +991,9 @@ def seed_demo():
     try:
         print("\nStarting synthetic demo-data seeding...\n")
 
+        organization, _ = get_or_create(
+            db, Organization, {"code": DEMO_ORGANIZATION["code"]}, {"name": DEMO_ORGANIZATION["name"], "is_active": True})
+
         for campus_data in DEMO_CAMPUSES:
             campus, created = get_or_create(
                 db,
@@ -995,6 +1001,7 @@ def seed_demo():
                 {"code": campus_data["code"]},
                 {
                     "name": campus_data["name"],
+                    "organization_id": organization.id,
                     "is_active": True,
                 },
             )
@@ -1110,9 +1117,33 @@ def main():
         ),
     )
 
+    parser.add_argument(
+        "--demo-kitchen",
+        action="store_true",
+        help=(
+            "Add a week of kitchen operations (items, suppliers, purchases, "
+            "consumption, waste, menus, staff, inspections, alert rules) to "
+            "the KC-DEMO-NORTH demo campus; needs migration d9f1b3a7c5e2"
+        ),
+    )
+
     args = parser.parse_args()
 
-    if args.invite_admin:
+    if args.demo_kitchen:
+        from scripts.kitchen_demo import seed_kitchen_demo
+
+        db = SessionLocal()
+        try:
+            result = seed_kitchen_demo(db)
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+        print(f"Kitchen demo data for {result['campus']} (week ending {result['anchor']}):")
+        for key, value in result["created"].items():
+            print(f"  {key}: {value} new")
+    elif args.invite_admin:
         invite_administrator()
     elif args.demo:
         seed_demo()

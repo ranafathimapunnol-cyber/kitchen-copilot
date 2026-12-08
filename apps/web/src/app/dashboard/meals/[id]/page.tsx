@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { ArrowLeft, Ban, CalendarRange, CircleCheck, CornerDownRight, History, Pencil, Plus, RotateCcw, Save, Scale, Trash2, UtensilsCrossed } from "lucide-react";
+import { ArrowLeft, Ban, CircleCheck, CornerDownRight, History, Pencil, Plus, RotateCcw, Save, Scale, Trash2, UtensilsCrossed } from "lucide-react";
 
 import { api } from "@/lib/api/client";
 import { MEAL_OPTIONS_ENDPOINT, mealActionEndpoint, mealDishEndpoint, mealRecordEndpoint } from "@/lib/api/endpoints";
@@ -28,7 +28,6 @@ import ReasonModal from "@/components/kitchen/ReasonModal";
 import CarryModal from "@/components/meals/CarryModal";
 import DishModal from "@/components/meals/DishModal";
 import DistributionModal from "@/components/meals/DistributionModal";
-import PlanComparison from "@/components/planning/PlanComparison";
 import Alert from "@/components/ui/Alert";
 import Badge from "@/components/ui/Badge";
 import Button from "@/components/ui/Button";
@@ -406,24 +405,6 @@ export default function MealRecordPage() {
           )}
         </div>
       </Card>
-
-      {record.planning && (
-        <Card>
-          <CardHeader title="Planned vs actual" icon={CalendarRange}
-            subtitle="The meal plan of this exact date and meal session (MEAL02, PLAN08). Plans in a same-named session are reported, never linked." />
-          <div className="space-y-4 px-5 pb-5">
-            {record.planning.session_warnings.map((warning) => <Alert key={warning} tone="warning" title="Not linked">{warning}</Alert>)}
-            {record.planning.comparison ? (
-              <PlanComparison comparison={record.planning.comparison} showPlanLink />
-            ) : (
-              <p className="text-sm text-slate-600">
-                No meal plan for this date and session.{" "}
-                <Link href="/dashboard/meal-plans/new" className="text-brand-700 hover:underline">Plan a meal</Link>
-              </p>
-            )}
-          </div>
-        </Card>
-      )}
 
       {manager && (
         <Card>
