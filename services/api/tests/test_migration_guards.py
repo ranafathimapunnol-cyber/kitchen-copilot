@@ -1,10 +1,11 @@
 """The guarded migrations refuse to run without their exact authorization.
 
-The API container runs "alembic upgrade head" at start; these guards are what
-stop a rebuilt image from applying M1, M2 or M3 to a database with real
-records. The checks run before any schema operation, so they are tested here
-without a database. The CI workflow authorizes them only for its fresh,
-empty service database (scripts/ci_migrate.sh).
+The API container runs "alembic upgrade head" at startup. These guards
+prevent unauthorized migrations from being applied to databases with
+existing records. All guarded migrations (M1-M12) are tested here.
+
+The CI workflow authorizes them only for its fresh, empty service database
+(scripts/ci_migrate.sh).
 """
 
 import importlib.util
@@ -22,6 +23,10 @@ GUARDED = {
     "f6b2d8e4a1c9": ("f6b2d8e4a1c9_alert_notification_permissions.py", "KC_AUTHORIZE_MIGRATION"),
     "a1f5c7e3b9d2": ("a1f5c7e3b9d2_meals_tasks_remove_feedback.py", "KC_AUTHORIZE_MIGRATION"),
     "b2c6d8f0a4e1": ("b2c6d8f0a4e1_task_sources_comments_attachments.py", "KC_AUTHORIZE_MIGRATION"),
+    "c8d4f2a6e1b3": ("c8d4f2a6e1b3_inventory_workspace_fields.py", "KC_AUTHORIZE_MIGRATION"),
+    "d4a7e1c9b2f5": ("d4a7e1c9b2f5_automation_engine.py", "KC_AUTHORIZE_MIGRATION"),
+    "e5f7a9c1b3d6": ("e5f7a9c1b3d6_alert_rule_other_source.py", "KC_AUTHORIZE_MIGRATION"),
+    "b8e2d4f6a1c3": ("b8e2d4f6a1c3_organisation_branding.py", "KC_AUTHORIZE_MIGRATION"),
 }
 
 
@@ -41,7 +46,7 @@ def test_guard_names_the_expected_variable(revision):
 
 
 @pytest.mark.parametrize("revision", GUARDED)
-@pytest.mark.parametrize("value", [None, "", "yes", "true", "1", "d5e8f0b2a314x"])
+@pytest.mark.parametrize("value", [None, "", "yes", "true", "1", "wrong-revision"])
 def test_guard_refuses_missing_or_wrong_authorization(revision, value, monkeypatch):
     module = load(revision)
     monkeypatch.delenv("KC_AUTHORIZE_M1", raising=False)

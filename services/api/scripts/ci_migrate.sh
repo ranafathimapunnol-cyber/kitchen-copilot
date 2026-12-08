@@ -122,6 +122,19 @@ expect_refusal "M10 without KC_AUTHORIZE_MIGRATION" alembic upgrade d4a7e1c9b2f5
 expect_refusal "M10 with M9's value" env KC_AUTHORIZE_MIGRATION=c8d4f2a6e1b3 alembic upgrade d4a7e1c9b2f5
 [ "$(current)" = "c8d4f2a6e1b3" ] || { echo "FAIL: revision moved after a refused M10" >&2; exit 1; }
 KC_AUTHORIZE_MIGRATION=d4a7e1c9b2f5 alembic upgrade d4a7e1c9b2f5
+
+# M11: allow OTHER as an alert-rule data source.
+expect_refusal "M11 without KC_AUTHORIZE_MIGRATION" alembic upgrade e5f7a9c1b3d6
+expect_refusal "M11 with M10's value" env KC_AUTHORIZE_MIGRATION=d4a7e1c9b2f5 alembic upgrade e5f7a9c1b3d6
+[ "$(current)" = "d4a7e1c9b2f5" ] || { echo "FAIL: revision moved after a refused M11" >&2; exit 1; }
+KC_AUTHORIZE_MIGRATION=e5f7a9c1b3d6 alembic upgrade e5f7a9c1b3d6
+
+# M12: organisation branding.
+expect_refusal "M12 without KC_AUTHORIZE_MIGRATION" alembic upgrade b8e2d4f6a1c3
+expect_refusal "M12 with M11's value" env KC_AUTHORIZE_MIGRATION=e5f7a9c1b3d6 alembic upgrade b8e2d4f6a1c3
+[ "$(current)" = "e5f7a9c1b3d6" ] || { echo "FAIL: revision moved after a refused M12" >&2; exit 1; }
+KC_AUTHORIZE_MIGRATION=b8e2d4f6a1c3 alembic upgrade b8e2d4f6a1c3
+
 alembic upgrade head
 
 head=$(alembic heads | awk '{print $1}' | head -1)
